@@ -1,51 +1,124 @@
-# FinNova Bank
+# FinNova Bank: Fintech course project (ELTE)
 
-Digital banking and payments platform built as a team project for the Fintech course at ELTE (Budapest), autumn 2026.
+Group project for the Fintech course. We build parts of a digital bank, FinNova Bank, week by week.
 
-FinNova Bank combines a REST banking API, a digital wallet with card top-ups and peer-to-peer payments, signed QR payments, a link to an Ethereum smart contract, and an AI assistant, deployed to AWS with automated testing and deployment.
-
-## My contribution
-
-I developed the core of the platform:
-
-- **Banking API** in Python and Flask: customers, accounts, the wallet, transfers and transaction history, documented with OpenAPI and Swagger UI
-- **Payments**: card top-ups through Stripe test mode or a mock gateway, with signed webhooks and protection against double booking
-- **Peer-to-peer transfers and QR payments**: risk checks, idempotent requests, HMAC-signed QR codes with expiry
-- **Blockchain link**: connecting customer wallets to the FinNova Bank smart contract with web3.py, plus a React and MetaMask frontend
-- **AI financial assistant**: a RAG assistant over the bank's policy documents (LangChain, ChromaDB, a local Qwen3 model in Ollama) that answers with sources, in the API and the wallet app
-- **Smart contract and DApp**: a Solidity bank contract (deposit, withdraw, transfer, balance) with unit tests, and a React DApp using ethers.js and MetaMask
-- **Cloud deployment**: Docker, AWS Elastic Beanstalk, Neon PostgreSQL and a GitHub Actions pipeline that tests and deploys every change
-- **Reliability fixes**: safe concurrent account creation and customer registration, and 64-bit monetary amounts in PostgreSQL
-- **Automated tests** for the API, wallet, transfers, QR payments, history, blockchain link and deployment
-
-## Security highlights
-
-- Webhooks are rejected if the signature is missing, wrong, replayed or older than five minutes
-- Each payment event is booked once, so a repeated webhook cannot add money twice
-- The browser can never credit a wallet directly; only a verified gateway event can
-- QR codes are signed on the server, so a changed amount, wallet or expiry is refused
-- Secrets are read from environment variables, and production refuses to start with demo secrets
-
-## Tech stack
-
-Python, Flask, SQLite, PostgreSQL, Solidity, web3.py, Ganache, React, Vite, ethers.js, MetaMask, LangChain, ChromaDB, Ollama, Stripe, Docker, AWS Elastic Beanstalk, GitHub Actions, pytest
-
-## Repository layout
-
-| Folder | Contents |
+| Folder / file | What it is |
 | --- | --- |
-| `API/` | Flask application, domain rules, database layer, payment gateways, QR payments, blockchain link and tests |
-| `Wallet/` | React wallet app (dashboard, top-up, send, receive, QR payment, history, blockchain and assistant pages), plan and design docs |
-| `Assistant/` | RAG financial assistant: policy documents, ingestion, retrieval and tests |
-| `Blockchain/` | Solidity contract, unit tests, deployment guide and the React DApp in `Blockchain/dapp/` |
-| `.github/workflows/`, `Dockerfile`, `scripts/` | CI/CD pipeline and AWS setup |
-| `FinNova_Customer_Journey_BPMN.pdf` | Customer journey model in BPMN |
-| `SETUP.md` | How to install and run every part |
-| `DEPLOYMENT.md` | Cloud architecture and deployment guide |
+| `FinNova_Customer_Journey_BPMN.pdf` | Customer journey in BPMN |
+| `API/` | Week 5: REST API (Flask, OpenAPI, Swagger, tests). Since the wallet project also the wallet backend and the card gateways (Stripe test mode / mock) |
+| `Wallet/` | Digital wallet and payment app: React frontend, plan and docs. See `Wallet/PLAN.md` and `Wallet/README.md` (how to run) |
+| `Assistant/` | AI financial assistant (RAG): FinNova policy documents, LangChain, ChromaDB and Qwen3 4B Instruct in Ollama. Answers questions with sources in the API (`POST /api/v1/assistant/ask`) and on the **Ask FinNova** page of the wallet. See `Assistant/README.md` |
+| `DEPLOYMENT.md` | Cloud deployment: the API on AWS Elastic Beanstalk with a Neon PostgreSQL database, CI/CD with GitHub Actions (`.github/workflows/api-deploy.yml`, `Dockerfile`, `scripts/aws-setup.sh`) |
+| `Blockchain/` | Smart contract: Solidity bank contract (deposit, withdraw, transfer, check balance), Remix unit tests, deployment guide with Ganache and MetaMask. `Blockchain/dapp/`: the FinNova Bank DApp (React, ethers.js, MetaMask) on top of the contract. See `Blockchain/README.md` and `Blockchain/dapp/README.md`. The wallet is linked to the same contract (`API/chain.py`, **Blockchain** page of the wallet) |
 
-## Running the tests
+
+## What you need to install
+
+| Tool | Version | Needed for | macOS (Homebrew) / download |
+| --- | --- | --- | --- |
+| Git | any | getting the code | `xcode-select --install` or https://git-scm.com |
+| Python | **3.10 or newer** (the macOS system `python3` can be 3.9) | API and AI assistant | `brew install python@3.12` or https://www.python.org/downloads |
+| Node.js (with npm) | **20 or newer** | wallet frontend and DApp | `brew install node` or https://nodejs.org |
+| Google Chrome + **MetaMask** extension | latest | DApp | https://metamask.io/download |
+| Ollama + models `qwen3:4b-instruct`, `nomic-embed-text` | latest | AI assistant (optional) | installed for you by `bash Assistant/setup.sh`, or https://ollama.com/download |
+| Stripe CLI | latest | only for Stripe test mode (optional, the mock gateway needs nothing) | `brew install stripe/stripe-cli/stripe` |
+| Remix IDE | browser or Desktop | only for the Remix part of the smart contract lab | https://remix.ethereum.org |
+
+Python and npm packages (Flask, LangChain, React, ethers.js, Ganache, ...) are
+installed by the commands below, into `API/.venv` and the `node_modules` folders.
+Check your versions with `python3 --version` and `node --version`.
+
+## How to run the app (API, wallet and AI assistant)
+
+**Terminal 1: the API** (Flask, port 8000)
 
 ```bash
 cd API
-python -m pytest
+python3 -m venv .venv            # once
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt  # once
+python app.py
 ```
+
+Swagger UI: http://localhost:8000/docs (click **Authorize**, token `finnova-demo-token`).
+
+**Terminal 2: the wallet** (React, port 5173)
+
+```bash
+cd Wallet/frontend
+npm install                      # once
+npm run dev
+```
+
+Open **http://localhost:5173/app/** and pick a demo user. Or run `npm run build`
+once and use http://localhost:8000/app/ with only terminal 1.
+
+**AI assistant ("Ask FinNova"), optional.** Run once from the repository folder:
+
+```bash
+bash Assistant/setup.sh
+```
+
+It installs Ollama if it is missing (it asks first), downloads the two models
+(about 3 GB), installs the Python packages into `API/.venv`, builds the vector
+store and runs a demo. Restart `python app.py` afterwards. Without it, the app
+works and only the assistant page says it is not available.
+
+More: `Wallet/README.md` (demo steps, Stripe test mode) and `Assistant/README.md`.
+
+## How to run the DApp (blockchain)
+
+Three terminals, all in `Blockchain/dapp`:
+
+```bash
+cd Blockchain/dapp
+npm install                      # once
+
+npm run chain                    # terminal 1: local Ganache blockchain, leave it running
+npm run deploy                   # terminal 2: deploys FinNovaBank (once per new chain)
+npm run dev                      # terminal 3: the DApp
+```
+
+Open **http://localhost:5174** in Chrome with MetaMask and click **Connect
+MetaMask**. MetaMask needs the Ganache test accounts once: import the wallet
+with Ganache's public test phrase or the private keys of Customer A and B,
+listed in `Blockchain/dapp/README.md` (only for this local test chain, never
+for real money). The DApp offers to add the **Ganache Local** network (chain
+ID 1337) to MetaMask.
+
+More: `Blockchain/dapp/README.md` (MetaMask setup, demo steps, screenshots) and
+`Blockchain/README.md` (the contract in Remix).
+
+## Wallet ↔ blockchain
+
+The wallet app and the DApp use the same FinNova Bank contract. On the
+**Blockchain** page of the wallet a customer links their MetaMask address (one
+signature, no gas) and moves money both ways:
+
+- **Wallet → blockchain**: EUR leave the wallet, the FinNova operator account
+  sends the same value in ETH to the customer inside the contract.
+- **Blockchain → wallet**: the customer sends ETH to FinNova inside the contract
+  with MetaMask, the API checks the transaction on the chain and credits EUR.
+
+Fixed demo rate: 1 ETH = 2,000 EUR. To try it, start the chain and deploy the
+contract (`npm run chain` and `npm run deploy` in `Blockchain/dapp`, see above),
+then start the API and the wallet as in "How to run the app", open the
+dashboard and click **Blockchain**. Without Ganache the rest of the app works
+and the page says how to start it. Details: `Wallet/README.md`, section
+"Blockchain link".
+
+## Tests
+
+From the repository folder:
+
+```bash
+(cd API && .venv/bin/python -m pytest -v)              # API, wallet, blockchain link and assistant endpoints
+# the same tests on PostgreSQL (what the cloud uses), e.g. with a local Docker postgres:
+(cd API && DATABASE_URL=postgresql://postgres:pg@localhost:55432/finnova .venv/bin/python -m pytest)
+(cd Assistant && ../API/.venv/bin/python -m pytest)    # AI assistant (no Ollama needed)
+(cd Blockchain/dapp && npm test)                       # DApp against a Ganache chain
+```
+
+`API/test_chain.py` uses an in-memory chain. Its last test also runs a real
+round trip (wallet → contract → wallet) when Ganache with the deployed contract
+is running, otherwise it is skipped.
