@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mock Gateway - Checkout</title>
+  <!-- This page belongs to the mock card gateway, not to the FinNova app.
+       With Stripe the customer sees the Stripe Checkout page instead. -->
+  <style>
+    body { margin: 0; background: #f6f9fc; font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; color: #1a1f36; }
+    .box { max-width: 400px; margin: 48px auto; padding: 0 16px; }
+    .card { background: #fff; border: 1px solid #e3e8ee; border-radius: 10px; padding: 24px; }
+    .test { display: inline-block; background: #ffde92; color: #5a3c00; font-size: 12px; font-weight: bold; padding: 2px 8px; border-radius: 4px; }
+    .amount { font-size: 30px; font-weight: bold; margin: 8px 0 20px; }
+    label { display: block; font-size: 13px; margin: 12px 0 4px; color: #4f566b; }
+    input { width: 100%; box-sizing: border-box; padding: 10px; font-size: 15px; border: 1px solid #cfd7df; border-radius: 6px; }
+    .row { display: flex; gap: 10px; }
+    .row > div { flex: 1; }
+    button { width: 100%; padding: 12px; margin-top: 20px; font-size: 15px; border: none; border-radius: 6px; cursor: pointer; }
+    #pay { background: #635bff; color: #fff; }
+    #pay:disabled { opacity: 0.6; }
+    #cancel { background: none; color: #4f566b; margin-top: 8px; }
+    .message { margin-top: 14px; padding: 10px; border-radius: 6px; font-size: 14px; }
+    .message.error { background: #fdecea; color: #a41c1c; }
+    .message.ok { background: #e6f6ec; color: #1e6b3a; }
+    .muted { color: #697386; font-size: 14px; margin-top: 8px; }
+    .hint { font-size: 12px; color: #697386; margin-top: 16px; line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <div class="card">
+      <span class="test">TEST MODE</span>
+      <div class="muted">Mock Gateway · FinNova wallet top-up</div>
+      <div class="amount" id="amount">...</div>
+
+      <form id="form">
+        <label for="number">Card number</label>
+        <input id="number" autocomplete="off" placeholder="4242 4242 4242 4242" required>
+        <div class="row">
+          <div>
+            <label for="expiry">Expiry (MM/YY)</label>
+            <input id="expiry" placeholder="12/30" required>
+          </div>
+          <div>
+            <label for="cvc">CVC</label>
+            <input id="cvc" placeholder="123" required>
+          </div>
+        </div>
+        <button id="pay" type="submit">Pay</button>
+      </form>
+      <button id="cancel" type="button">Cancel and go back</button>
+      <div id="message" class="message" hidden></div>
+
+      <div class="hint">
+        Test cards: 4242 4242 4242 4242 succeeds, 4000 0000 0000 0002 is declined,
+        4000 0000 0000 9995 has insufficient funds.
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const intentId = location.pathname.split("/").pop();
+    const base = `/mock-gateway`;
+    const message = document.getElementById("message");
+    const payButton = document.getElementById("pay");
+
+    function show(text, kind) {
+      message.textContent = text;
+      message.className = `message ${kind}`;
+      message.hidden = false;
+    }
+
+    async function call(method, path, body) {
+      const response = await fetch(base + path, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message);
+      return data;
+    }
+
+    async function load() {
+      try {
+        const intent = await call("GET", `/intents/${intentId}`);
+        document.getElementById("amount").textContent = `${intent.amount.amount} ${intent.amount.currency}`;
+        if (intent.status !== "open") {
+          payButton.disabled = true;
+          show(`This checkout is already ${intent.status}.`, "error");
+        }
+      } catch (e) {
+        payButton.disabled = true;
+        show(e.message, "error");
+      }
+    }
+
+    document.getElementById("form").onsubmit = async (event) => {
+      event.preventDefault();
+      payButton.disabled = true;
+      try {
+        const result = await call("POST", `/checkout/${intentId}/pay`, {
+          cardNumber: document.getElementById("number").value,
+          expiry: document.getElementById("expiry").value,
+          cvc: document.getElementById("cvc").value,
+        });
+        if (result.status === "succeeded") {
+          show("Payment succeeded, going back to FinNova...", "ok");
+          setTimeout(() => { location.href = result.redirectUrl; }, 1200);
+        } else {
+          // like Stripe: the checkout stays open and another card can be tried
+          show(`Your card was declined (${result.failureCode}). Try another card.`, "error");
+          payButton.disabled = false;
+        }
+      } catch (e) {
+        show(e.message, "error");
+        payButton.disabled = false;
+      }
+    };
+
+    document.getElementById("cancel").onclick = async () => {
+      try {
+        const result = await call("POST", `/checkout/${intentId}/cancel`);
+        location.href = result.redirectUrl;
+      } catch (e) {
+        show(e.message, "error");
+      }
+    };
+
+    load();
+  </script>
+</body>
+</html>

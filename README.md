@@ -12,6 +12,8 @@ I developed the core of the platform:
 - **Payments**: card top-ups through Stripe test mode or a mock gateway, with signed webhooks and protection against double booking
 - **Peer-to-peer transfers and QR payments**: risk checks, idempotent requests, HMAC-signed QR codes with expiry
 - **Blockchain link**: connecting customer wallets to the FinNova Bank smart contract with web3.py, plus a React and MetaMask frontend
+- **AI financial assistant**: a RAG assistant over the bank's policy documents (LangChain, ChromaDB, a local Qwen3 model in Ollama) that answers with sources, in the API and the wallet app
+- **Smart contract and DApp**: a Solidity bank contract (deposit, withdraw, transfer, balance) with unit tests, and a React DApp using ethers.js and MetaMask
 - **Cloud deployment**: Docker, AWS Elastic Beanstalk, Neon PostgreSQL and a GitHub Actions pipeline that tests and deploys every change
 - **Reliability fixes**: safe concurrent account creation and customer registration, and 64-bit monetary amounts in PostgreSQL
 - **Automated tests** for the API, wallet, transfers, QR payments, history, blockchain link and deployment
@@ -26,15 +28,19 @@ I developed the core of the platform:
 
 ## Tech stack
 
-Python, Flask, SQLite, PostgreSQL, web3.py, React, Vite, ethers.js, MetaMask, Stripe, Docker, AWS Elastic Beanstalk, GitHub Actions, pytest
+Python, Flask, SQLite, PostgreSQL, Solidity, web3.py, Ganache, React, Vite, ethers.js, MetaMask, LangChain, ChromaDB, Ollama, Stripe, Docker, AWS Elastic Beanstalk, GitHub Actions, pytest
 
 ## Repository layout
 
 | Folder | Contents |
 | --- | --- |
 | `API/` | Flask application, domain rules, database layer, payment gateways, QR payments, blockchain link and tests |
-| `Wallet/frontend/src/` | React wallet app: dashboard, top-up, send, receive, QR payment, history, blockchain and assistant pages |
-| `Wallet/README.md` | Detailed run guide, design choices and demo steps |
+| `Wallet/` | React wallet app (dashboard, top-up, send, receive, QR payment, history, blockchain and assistant pages), plan and design docs |
+| `Assistant/` | RAG financial assistant: policy documents, ingestion, retrieval and tests |
+| `Blockchain/` | Solidity contract, unit tests, deployment guide and the React DApp in `Blockchain/dapp/` |
+| `.github/workflows/`, `Dockerfile`, `scripts/` | CI/CD pipeline and AWS setup |
+| `FinNova_Customer_Journey_BPMN.pdf` | Customer journey model in BPMN |
+| `SETUP.md` | How to install and run every part |
 | `DEPLOYMENT.md` | Cloud architecture and deployment guide |
 
 ## Running the tests

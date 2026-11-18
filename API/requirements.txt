@@ -1,0 +1,9 @@
+flask>=3.0
+pytest>=8.0
+stripe>=11.0
+qrcode[pil]>=7.4
+# cloud: PostgreSQL driver (used when DATABASE_URL is set) and the web server
+psycopg[binary]>=3.2
+psycopg-pool>=3.2
+gunicorn>=23.0
+web3>=7.0

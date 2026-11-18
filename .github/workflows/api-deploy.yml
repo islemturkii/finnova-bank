@@ -1,0 +1,118 @@
+# CI/CD for the FinNova Bank REST API
+#
+#   every push and pull request:  tests on SQLite and on PostgreSQL
+#   push to main:                 upload the source bundle (Dockerfile + API) to
+#                                 S3, deploy it to Elastic Beanstalk (which builds
+#                                 and runs the Docker image), check /health
+#
+# AWS login: the IAM user finnova-github-deploy, which may only deploy Beanstalk
+# apps (our Free plan project does not allow keyless OIDC login). Its key is in
+# the repository secrets AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, the region
+# and bucket in the variables AWS_REGION / EB_BUCKET (Settings > Secrets and
+# variables > Actions), all set up by scripts/aws-setup.sh. See DEPLOYMENT.md.
+
+name: API CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths: ["API/**", "Assistant/finnova_assistant/**", "Dockerfile", ".dockerignore", ".github/workflows/api-deploy.yml"]
+  pull_request:
+    paths: ["API/**", "Assistant/finnova_assistant/**", "Dockerfile", ".dockerignore", ".github/workflows/api-deploy.yml"]
+  workflow_dispatch:
+
+# one deployment at a time, a newer push waits for the running one
+concurrency:
+  group: api-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'eu-north-1' }}
+  EB_APP: finnova-api
+  EB_ENV: finnova-api-prod
+
+jobs:
+  test:
+    name: Tests (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        database: [sqlite, postgresql]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: finnova_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: API/requirements.txt
+      - run: pip install -r API/requirements.txt
+      - name: pytest
+        working-directory: API
+        env:
+          DATABASE_URL: ${{ matrix.database == 'postgresql' && 'postgresql://postgres:postgres@localhost:5432/finnova_test' || '' }}
+        run: python -m pytest -v
+
+  deploy:
+    name: Deploy to Elastic Beanstalk
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.url }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: AWS login
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload the source bundle
+        id: bundle
+        run: |
+          VERSION="${GITHUB_SHA::7}-${GITHUB_RUN_NUMBER}"
+          bash scripts/eb-bundle.sh bundle.zip
+          aws s3 cp bundle.zip "s3://${{ vars.EB_BUCKET }}/bundles/${VERSION}.zip"
+          aws elasticbeanstalk create-application-version --application-name "$EB_APP" \
+            --version-label "$VERSION" --description "${GITHUB_SHA}" \
+            --source-bundle "S3Bucket=${{ vars.EB_BUCKET }},S3Key=bundles/${VERSION}.zip" >/dev/null
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy
+        id: deploy
+        env:
+          VERSION: ${{ steps.bundle.outputs.version }}
+        run: |
+          aws elasticbeanstalk update-environment --environment-name "$EB_ENV" --version-label "$VERSION" \
+            --option-settings "Namespace=aws:elasticbeanstalk:application:environment,OptionName=APP_VERSION,Value=${GITHUB_SHA::7}" >/dev/null
+          aws elasticbeanstalk wait environment-updated --environment-names "$EB_ENV"
+          read -r STATUS HEALTH CNAME DEPLOYED < <(aws elasticbeanstalk describe-environments --environment-names "$EB_ENV" \
+            --query "Environments[0].[Status,Health,CNAME,VersionLabel]" --output text)
+          echo "status=$STATUS health=$HEALTH version=$DEPLOYED"
+          test "$DEPLOYED" = "$VERSION"
+          echo "url=http://${CNAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test
+        env:
+          URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          curl -fsS --retry 10 --retry-delay 6 --retry-all-errors "$URL/health" | tee health.json
+          grep -q '"engine":"postgresql"' health.json
+          grep -q "\"version\":\"${GITHUB_SHA::7}\"" health.json
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/v1/wallets/WAL-DEMO0001")" = 401
+          echo "### Deployed ${GITHUB_SHA::7}: $URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "Swagger UI: $URL/docs" >> "$GITHUB_STEP_SUMMARY"

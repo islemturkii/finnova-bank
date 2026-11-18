@@ -1,0 +1,3144 @@
+openapi: 3.0.3
+info:
+  title: FinNova Bank Digital Banking API
+  version: 1.3.0
+  description: |
+    REST API for the FinNova Bank digital banking app (Week 5 deliverable,
+    extended in the wallet project with the **Wallet** context).
+
+    The API follows our DDD domain model. Each tag is one bounded context:
+    **Customer Onboarding**, **Accounts** and **Payments**. Transaction history
+    is read from the `LedgerEntry` entities of the Accounts context.
+
+    Some rules that apply to every endpoint:
+    - Money is always a `Money` object with `amount` as a string with 2 decimals
+      (for example `"25.00"`) and a `currency` (`EUR` or `HUF`). We use a string
+      so that no rounding happens with floating point numbers.
+    - All timestamps are UTC in ISO 8601 format.
+    - Every error has the same `Error` format.
+    - All endpoints need a bearer token. The Authentication context is not part
+      of this task, so the demo server accepts one fixed token: `finnova-demo-token`.
+      The only exceptions are the gateway endpoints (see below).
+
+    **Wallet project.** A customer has a wallet with a balance and tops it up by
+    card. The card payment goes through **Stripe in test mode** when the server
+    has a Stripe test key, otherwise through our **mock gateway**, which works the
+    same way. To try a top-up with the mock gateway:
+    1. `POST /wallets/{walletId}/topups` with `WAL-DEMO0001`. Open the `checkoutUrl`
+       in the browser and pay with `4242 4242 4242 4242`, or copy the ID at the end
+       of the URL and use `POST /mock-gateway/checkout/{intentId}/pay` below.
+    2. `GET /wallets/WAL-DEMO0001`: the balance went up.
+
+    With `4000 0000 0000 0002` the card is declined and the balance does not change.
+
+    **P2P transfer.** `POST /transfers` with `fromWalletId: WAL-DEMO0001`,
+    `to: maya.kovacs@finnova.example` (or `+36301234567` or `WAL-DEMO0002`) and
+    an amount. Every transfer needs an `Idempotency-Key` header (any text of 8
+    to 64 characters, for example a UUID).
+
+    **QR payment.** `POST /qr-payments` with `walletId: WAL-DEMO0002` (Maya
+    receives). Copy `qrContent` from the answer, then `POST /qr-payments/{qrId}/pay`
+    with `payerWalletId: WAL-DEMO0001` and that `qrContent`. Paying it a second
+    time, or after 10 minutes, is refused.
+
+    **FinNova assistant.** `POST /assistant/ask` answers questions about the
+    bank's policies with RAG: the question is matched against our policy
+    documents (embeddings in ChromaDB) and a local LLM (Qwen3 4B Instruct in Ollama)
+    answers only from the best matching parts, with numbered sources. It needs
+    Ollama running on the same computer (see `Assistant/README.md`).
+  contact:
+    name: FinNova student project team (ELTE, Fintech course)
+servers:
+  - url: /api/v1
+    description: This server (the cloud deployment or python app.py, whichever serves this page)
+  - url: http://localhost:8000/api/v1
+    description: Local demo server (python app.py)
+tags:
+  - name: Customer Onboarding
+    description: Register new customers (Customer aggregate)
+  - name: Accounts
+    description: Open accounts and read balances (Account aggregate)
+  - name: Payments
+    description: Send money to a beneficiary (Payment aggregate)
+  - name: Transactions
+    description: Transaction history of an account (LedgerEntry entities)
+  - name: Wallet
+    description: Create a wallet and read the balance (Wallet aggregate, wallet project)
+  - name: Top-up
+    description: Add money to a wallet by card, through Stripe or the mock gateway
+  - name: P2P Transfer
+    description: Send money from one wallet to another FinNova wallet (by wallet ID, phone or e-mail)
+  - name: QR Payment
+    description: |
+      The receiver makes a QR code, the payer scans it and pays. The QR content
+      is signed (HMAC-SHA256), valid for 10 minutes and can be paid once. Format:
+      `FNQR|1|<qrId>|<walletId>|<amount>|<currency>|<expires unix time>|<signature>`
+      (see `Wallet/docs/qr-format.md`).
+  - name: Payment History
+    description: All lines of a wallet (top-ups, P2P and QR payments), with filters and pages
+  - name: Blockchain
+    description: |
+      Link a EUR wallet to an Ethereum address (MetaMask signature) and move
+      money between the wallet and the FinNova Bank smart contract of the Lab 11
+      DApp (local Ganache chain). Wallet to blockchain: the wallet is debited in
+      EUR and the FinNova operator account calls `transfer(address, amount)` in
+      the contract. Blockchain to wallet: the customer calls
+      `transfer(operator, amount)` with MetaMask, and the API checks the
+      `Transferred` event and credits EUR once per transaction hash. Fixed demo
+      rate (`FINNOVA_ETH_EUR_RATE`, default 1 ETH = 2000 EUR). Switched off in
+      production (`FINNOVA_CHAIN=off`).
+  - name: Assistant
+    description: AI assistant that answers questions about FinNova's policies (RAG with a local LLM)
+  - name: Mock Gateway
+    description: |
+      Our own card gateway that works like Stripe Checkout. It is used when the
+      server has no Stripe key. These endpoints do not need the bearer token.
+      Only test cards are accepted (the same as in the Stripe sandbox):
+
+      | Card number | Result |
+      | --- | --- |
+      | 4242 4242 4242 4242 | Payment succeeds |
+      | 4000 0000 0000 0002 | Card declined (`card_declined`) |
+      | 4000 0000 0000 9995 | Insufficient funds on the card (`insufficient_funds`) |
+security:
+  - bearerAuth: []
+
+paths:
+  /customers:
+    post:
+      tags: [Customer Onboarding]
+      summary: Create a new customer
+      operationId: createCustomer
+      description: |
+        Registers a new customer. This is stage 1 of our BPMN customer journey.
+
+        The customer must be at least 18 years old, the identity document must
+        not be expired, and the e-mail must not be used by another customer.
+
+        In the real system the KYC and Compliance context would now check the
+        identity document with the eKYC provider. KYC is not part of this task,
+        so the demo server approves the check straight away and the new customer
+        is returned with status `VERIFIED`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCustomerRequest'
+            example:
+              personalDetails:
+                firstName: Maya
+                lastName: Kovacs
+                dateOfBirth: '1998-04-17'
+                nationality: HU
+              contactInfo:
+                email: maya.kovacs@example.com
+                phoneNumber: '+36301234567'
+              address:
+                street: Pazmany Peter setany 1/A
+                city: Budapest
+                postalCode: '1117'
+                country: HU
+              identityDocument:
+                documentType: ID_CARD
+                documentNumber: '123456AB'
+                expiryDate: '2031-06-30'
+      responses:
+        '201':
+          description: Customer created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: A customer with this e-mail already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 409
+                error: EMAIL_ALREADY_REGISTERED
+                message: A customer with this e-mail already exists
+                timestamp: '2026-10-12T10:15:00Z'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+
+  /customers/{customerId}:
+    get:
+      tags: [Customer Onboarding]
+      summary: Get a customer
+      operationId: getCustomer
+      description: |
+        The customer's details. The wallet dashboard uses it to show the owner's
+        name, e-mail, phone and address. The ID document number is masked.
+      parameters:
+        - name: customerId
+          in: path
+          required: true
+          schema:
+            type: string
+          example: CUS-DEMO0001
+      responses:
+        '200':
+          description: The customer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Customer not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 404
+                error: CUSTOMER_NOT_FOUND
+                message: Customer CUS-XXXX does not exist
+                timestamp: '2026-11-05T10:00:00Z'
+
+  /accounts:
+    post:
+      tags: [Accounts]
+      summary: Open a new bank account
+      operationId: openAccount
+      description: |
+        Opens a new account for a customer. This is stage 3 of the BPMN journey.
+
+        Only a customer with status `VERIFIED` or `ACTIVE` can open an account
+        (rule of the Customer aggregate). The new account gets a Hungarian IBAN,
+        a balance of 0.00 and a default daily limit (2000.00 EUR or 800000.00 HUF).
+        After the first account the customer status becomes `ACTIVE`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenAccountRequest'
+            example:
+              customerId: CUS-DEMO0001
+              accountType: CURRENT
+              currency: EUR
+      responses:
+        '201':
+          description: Account opened
+          headers:
+            Location:
+              description: URL of the new account
+              schema:
+                type: string
+                example: /api/v1/accounts/ACC-1C9D04E7
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Customer not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 404
+                error: CUSTOMER_NOT_FOUND
+                message: Customer CUS-XXXX does not exist
+                timestamp: '2026-10-12T10:15:00Z'
+        '409':
+          description: The customer is not verified yet, so no account can be opened
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 409
+                error: CUSTOMER_NOT_VERIFIED
+                message: The customer must be VERIFIED before an account can be opened
+                timestamp: '2026-10-12T10:15:00Z'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+
+  /accounts/{accountId}:
+    get:
+      tags: [Accounts]
+      summary: Get account details and balance
+      operationId: getAccount
+      parameters:
+        - name: accountId
+          in: path
+          required: true
+          description: ID of the account
+          schema:
+            type: string
+          example: ACC-DEMO0001
+      responses:
+        '200':
+          description: Account details with the current balance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/AccountNotFound'
+
+  /payments:
+    post:
+      tags: [Payments]
+      summary: Create a payment
+      operationId: createPayment
+      description: |
+        Sends money from a FinNova account to a beneficiary. This is stage 5 of
+        the BPMN journey and follows the same order as our sequence diagram.
+
+        **1. Validate the details.** Wrong format, an invalid IBAN or a currency
+        that does not match the source account are rejected with `400` or `422`.
+        No payment is created (BPMN gateway "Details valid?").
+
+        **2. Risk check.** The payment is created with status `SUBMITTED` and the
+        risk check runs: enough balance, within the daily limit, and a simple
+        fraud rule (more than 5 payments from the same account in 10 minutes
+        gives a high fraud score). The result is stored in `riskCheck`.
+
+        **3a. Check failed.** The payment becomes `REJECTED` and no money moves.
+        The response is still `201`, because the bank keeps every payment for
+        audit. `rejectionReason` says why (BPMN gateway "Funds and limits OK?").
+
+        **3b. Check passed.** The payment becomes `APPROVED`, the source account
+        is debited and the payment is settled. If the beneficiary IBAN belongs to
+        a FinNova account, that account is credited. Otherwise the demo simulates
+        the National Payment Network. The payment ends as `SETTLED` with a receipt.
+
+        **Idempotency.** The `Idempotency-Key` header protects against double
+        payments when the app retries. Sending the same key and body again
+        returns the first payment with `200`. The same key with a different body
+        returns `409`.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A unique value for each new payment, for example a UUID
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 64
+          example: 3f1c2a7e-5b8d-4c11-9a0e-6d2f4b7c8e10
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePaymentRequest'
+            examples:
+              internalTransfer:
+                summary: To another FinNova account (settled)
+                value:
+                  sourceAccountId: ACC-DEMO0001
+                  beneficiary:
+                    name: Alex Demo
+                    iban: HU67999000100000000000000002
+                  amount:
+                    amount: '25.00'
+                    currency: EUR
+                  reference: Rent contribution
+              externalTransfer:
+                summary: To another bank (simulated payment network)
+                value:
+                  sourceAccountId: ACC-DEMO0001
+                  beneficiary:
+                    name: Jonas Weber
+                    iban: DE89370400440532013000
+                  amount:
+                    amount: '120.50'
+                    currency: EUR
+                  reference: Invoice 2026-118
+              insufficientFunds:
+                summary: Not enough money (rejected)
+                value:
+                  sourceAccountId: ACC-DEMO0002
+                  beneficiary:
+                    name: Jonas Weber
+                    iban: DE89370400440532013000
+                  amount:
+                    amount: '300.00'
+                    currency: EUR
+                  reference: Too much
+              overDailyLimit:
+                summary: Over the daily limit (rejected)
+                value:
+                  sourceAccountId: ACC-DEMO0001
+                  beneficiary:
+                    name: Jonas Weber
+                    iban: DE89370400440532013000
+                  amount:
+                    amount: '2500.00'
+                    currency: EUR
+                  reference: Car deposit
+      responses:
+        '201':
+          description: |
+            Payment created. Check `status`: `SETTLED` means the money was sent,
+            `REJECTED` means the risk check failed and nothing was moved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+              examples:
+                settled:
+                  summary: Settled payment
+                  value:
+                    paymentId: PAY-5E0B7A13
+                    sourceAccountId: ACC-DEMO0001
+                    beneficiary:
+                      name: Alex Demo
+                      iban: HU67999000100000000000000002
+                    amount:
+                      amount: '25.00'
+                      currency: EUR
+                    reference: Rent contribution
+                    status: SETTLED
+                    riskCheck:
+                      enoughBalance: true
+                      withinLimit: true
+                      fraudScore: 10
+                      approved: true
+                    rejectionReason: null
+                    receipt:
+                      receiptId: RCP-0A4F6E21
+                      settlementRef: INTERNAL-8B21C3D4
+                      issuedAt: '2026-10-12T10:20:00Z'
+                    createdAt: '2026-10-12T10:20:00Z'
+                rejected:
+                  summary: Rejected payment
+                  value:
+                    paymentId: PAY-91D2C4F0
+                    sourceAccountId: ACC-DEMO0002
+                    beneficiary:
+                      name: Jonas Weber
+                      iban: DE89370400440532013000
+                    amount:
+                      amount: '300.00'
+                      currency: EUR
+                    reference: Too much
+                    status: REJECTED
+                    riskCheck:
+                      enoughBalance: false
+                      withinLimit: true
+                      fraudScore: 10
+                      approved: false
+                    rejectionReason: INSUFFICIENT_FUNDS
+                    receipt: null
+                    createdAt: '2026-10-12T10:21:00Z'
+        '200':
+          description: Same Idempotency-Key and body sent again. The first payment is returned and nothing is booked twice.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+              example:
+                paymentId: PAY-5E0B7A13
+                sourceAccountId: ACC-DEMO0001
+                beneficiary:
+                  name: Alex Demo
+                  iban: HU67999000100000000000000002
+                amount:
+                  amount: '25.00'
+                  currency: EUR
+                reference: Rent contribution
+                status: SETTLED
+                riskCheck:
+                  enoughBalance: true
+                  withinLimit: true
+                  fraudScore: 10
+                  approved: true
+                rejectionReason: null
+                receipt:
+                  receiptId: RCP-0A4F6E21
+                  settlementRef: INTERNAL-8B21C3D4
+                  issuedAt: '2026-10-12T10:20:00Z'
+                createdAt: '2026-10-12T10:20:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/AccountNotFound'
+        '409':
+          description: The Idempotency-Key was already used for a different payment
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 409
+                error: IDEMPOTENCY_KEY_REUSED
+                message: This Idempotency-Key was already used with a different request body
+                timestamp: '2026-10-12T10:15:00Z'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          description: The request is valid JSON but breaks a business rule (currency mismatch or same account)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 422
+                error: CURRENCY_MISMATCH
+                message: The payment currency must be the same as the source account currency (EUR)
+                timestamp: '2026-10-12T10:15:00Z'
+
+  /transactions:
+    get:
+      tags: [Transactions]
+      summary: Get the transaction history of an account
+      operationId: listTransactions
+      description: |
+        Returns the ledger entries of one account, newest first. Every settled
+        payment creates one `DEBIT` entry on the source account and, for an
+        internal transfer, one `CREDIT` entry on the beneficiary account.
+        Rejected payments do not create ledger entries.
+      parameters:
+        - name: accountId
+          in: query
+          required: true
+          description: The account whose history we want
+          schema:
+            type: string
+          example: ACC-DEMO0001
+        - name: direction
+          in: query
+          required: false
+          description: Only show debits or only credits
+          schema:
+            type: string
+            enum: [DEBIT, CREDIT]
+        - name: page
+          in: query
+          required: false
+          description: Page number, starting at 1
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: size
+          in: query
+          required: false
+          description: Number of entries per page
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: One page of the transaction history
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/AccountNotFound'
+
+  /wallets:
+    post:
+      tags: [Wallet]
+      summary: Create a wallet for a customer
+      operationId: createWallet
+      description: |
+        Opens a new wallet with a balance of 0.00 and a default daily limit
+        (1000.00 EUR or 400000.00 HUF).
+
+        Only a customer with status `VERIFIED` or `ACTIVE` can get a wallet (the same
+        rule as for accounts), and a customer can have one wallet per currency. The
+        demo customer `CUS-DEMO0003` (Ben Nagy) has no wallet yet, so the example
+        works on a fresh database. A customer created with `POST /customers` works too.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWalletRequest'
+            example:
+              customerId: CUS-DEMO0003
+              currency: EUR
+      responses:
+        '201':
+          description: Wallet created
+          headers:
+            Location:
+              description: URL of the new wallet
+              schema:
+                type: string
+                example: /api/v1/wallets/WAL-3F9A21C0
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Wallet'
+              example:
+                walletId: WAL-3F9A21C0
+                customerId: CUS-DEMO0003
+                ownerName: Ben Nagy
+                balance: {amount: '0.00', currency: EUR}
+                dailyLimit: {amount: '1000.00', currency: EUR}
+                status: ACTIVE
+                createdAt: '2026-10-19T10:15:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Customer not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 404
+                error: CUSTOMER_NOT_FOUND
+                message: Customer CUS-XXXX does not exist
+                timestamp: '2026-10-19T10:15:00Z'
+        '409':
+          description: The customer is not verified, or already has a wallet in this currency
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                alreadyExists:
+                  summary: Wallet already exists
+                  value:
+                    status: 409
+                    error: WALLET_ALREADY_EXISTS
+                    message: The customer already has a EUR wallet
+                    timestamp: '2026-10-19T10:15:00Z'
+                notVerified:
+                  summary: Customer not verified
+                  value:
+                    status: 409
+                    error: CUSTOMER_NOT_VERIFIED
+                    message: The customer must be VERIFIED before a wallet can be opened
+                    timestamp: '2026-10-19T10:15:00Z'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+
+  /wallets/{walletId}:
+    get:
+      tags: [Wallet]
+      summary: Get the wallet and the balance
+      operationId: getWallet
+      parameters:
+        - $ref: '#/components/parameters/WalletId'
+      responses:
+        '200':
+          description: The wallet with the current balance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Wallet'
+              example:
+                walletId: WAL-DEMO0001
+                customerId: CUS-DEMO0001
+                ownerName: Alex Demo
+                balance: {amount: '250.00', currency: EUR}
+                dailyLimit: {amount: '1000.00', currency: EUR}
+                status: ACTIVE
+                createdAt: '2026-10-19T10:00:00Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+
+  /wallets/{walletId}/topups:
+    post:
+      tags: [Top-up]
+      summary: Start a top-up by card
+      operationId: startTopup
+      description: |
+        Creates a checkout at the card gateway (Stripe Checkout, or the mock gateway)
+        and returns the `checkoutUrl` where the customer pays. **The wallet is not
+        credited yet.** The money is only added when the gateway calls our webhook
+        and says the card payment succeeded. After the checkout the customer is sent
+        back to the dashboard of the web app (`/app/dashboard?wallet=...&topup=...`).
+
+        One top-up can be at most 1000.00 EUR (400000.00 HUF), in the wallet currency.
+        A frozen wallet cannot be topped up.
+      parameters:
+        - $ref: '#/components/parameters/WalletId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartTopupRequest'
+            example:
+              amount: {amount: '20.00', currency: EUR}
+      responses:
+        '201':
+          description: Checkout created, waiting for the card payment
+          headers:
+            Location:
+              description: URL of the new top-up
+              schema:
+                type: string
+                example: /api/v1/wallets/WAL-DEMO0001/topups/TOP-5B1E0C2A
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Topup'
+              examples:
+                mock:
+                  summary: Mock gateway
+                  value:
+                    topupId: TOP-5B1E0C2A
+                    walletId: WAL-DEMO0001
+                    amount: {amount: '20.00', currency: EUR}
+                    status: CREATED
+                    gateway: mock
+                    checkoutUrl: http://localhost:8000/mock-gateway/checkout/mock_5b1e0c2a9d7f4e31
+                    cardLast4: null
+                    failureReason: null
+                    createdAt: '2026-10-19T10:20:00Z'
+                    updatedAt: '2026-10-19T10:20:00Z'
+                stripe:
+                  summary: Stripe test mode
+                  value:
+                    topupId: TOP-5B1E0C2A
+                    walletId: WAL-DEMO0001
+                    amount: {amount: '20.00', currency: EUR}
+                    status: CREATED
+                    gateway: stripe
+                    checkoutUrl: https://checkout.stripe.com/c/pay/cs_test_a1B2c3D4
+                    cardLast4: null
+                    failureReason: null
+                    createdAt: '2026-10-19T10:20:00Z'
+                    updatedAt: '2026-10-19T10:20:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+        '409':
+          description: The wallet is frozen
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 409
+                error: WALLET_FROZEN
+                message: This wallet is frozen and cannot be topped up
+                timestamp: '2026-10-19T10:20:00Z'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          description: Wrong currency, or the amount is over the top-up limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                currency:
+                  summary: Wrong currency
+                  value:
+                    status: 422
+                    error: CURRENCY_MISMATCH
+                    message: The top-up currency must be the wallet currency (EUR)
+                    timestamp: '2026-10-19T10:20:00Z'
+                tooLarge:
+                  summary: Over the limit
+                  value:
+                    status: 422
+                    error: TOPUP_TOO_LARGE
+                    message: One top-up can be at most 1000.00 EUR
+                    timestamp: '2026-10-19T10:20:00Z'
+        '502':
+          description: The card gateway (Stripe) could not be reached
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 502
+                error: GATEWAY_UNAVAILABLE
+                message: 'Stripe: Invalid API Key provided'
+                timestamp: '2026-10-19T10:20:00Z'
+
+  /wallets/{walletId}/topups/{topupId}:
+    get:
+      tags: [Top-up]
+      summary: Check the status of a top-up
+      operationId: getTopup
+      description: |
+        `CREATED` means the card is not paid yet. If a card was declined, the
+        top-up stays `CREATED` with a `failureReason`, because the customer can try
+        another card on the checkout page (like on Stripe). `FAILED` means the
+        checkout was cancelled or expired.
+      parameters:
+        - $ref: '#/components/parameters/WalletId'
+        - name: topupId
+          in: path
+          required: true
+          schema:
+            type: string
+          example: TOP-5B1E0C2A
+      responses:
+        '200':
+          description: The top-up with its current status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Topup'
+              examples:
+                succeeded:
+                  summary: Card payment succeeded
+                  value:
+                    topupId: TOP-5B1E0C2A
+                    walletId: WAL-DEMO0001
+                    amount: {amount: '20.00', currency: EUR}
+                    status: SUCCEEDED
+                    gateway: mock
+                    checkoutUrl: null
+                    cardLast4: '4242'
+                    failureReason: null
+                    createdAt: '2026-10-19T10:20:00Z'
+                    updatedAt: '2026-10-19T10:21:00Z'
+                declined:
+                  summary: Card declined, can still be paid with another card
+                  value:
+                    topupId: TOP-77C0E1D2
+                    walletId: WAL-DEMO0001
+                    amount: {amount: '20.00', currency: EUR}
+                    status: CREATED
+                    gateway: mock
+                    checkoutUrl: http://localhost:8000/mock-gateway/checkout/mock_77c0e1d2b3a49f10
+                    cardLast4: '0002'
+                    failureReason: card_declined
+                    createdAt: '2026-10-19T10:22:00Z'
+                    updatedAt: '2026-10-19T10:23:00Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No top-up with this ID for this wallet
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 404
+                error: TOPUP_NOT_FOUND
+                message: Top-up TOP-XXXX does not exist for this wallet
+                timestamp: '2026-10-19T10:20:00Z'
+
+  /wallets/{walletId}/transactions:
+    get:
+      tags: [Payment History]
+      summary: Payment history of a wallet
+      operationId: getWalletHistory
+      description: |
+        Every money movement of the wallet, newest first. Failed card tries
+        (`TOPUP` with `FAILED`) and payments rejected by the risk check
+        (`REJECTED`) are in the list too, but did not change the balance. The
+        `COMPLETED` lines add up to the balance.
+      parameters:
+        - $ref: '#/components/parameters/WalletId'
+        - name: type
+          in: query
+          required: false
+          description: |
+            One type or several with commas, for example `P2P_OUT,P2P_IN`. Types:
+            `TOPUP`, `P2P_OUT`, `P2P_IN`, `QR_PAY`, `QR_RECEIVE`, `CHAIN_OUT`, `CHAIN_IN`
+          schema:
+            type: string
+          example: P2P_OUT,P2P_IN
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [COMPLETED, FAILED, REJECTED]
+        - name: from
+          in: query
+          required: false
+          description: First day (UTC), included
+          schema:
+            type: string
+            format: date
+          example: '2026-10-01'
+        - name: to
+          in: query
+          required: false
+          description: Last day (UTC), included
+          schema:
+            type: string
+            format: date
+          example: '2026-10-31'
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: size
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: One page of the history
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletTransactionPage'
+              example:
+                walletId: WAL-DEMO0001
+                page: 1
+                size: 20
+                totalItems: 4
+                totalPages: 1
+                items:
+                  - txId: WTX-9A3C11F0
+                    type: QR_PAY
+                    direction: DEBIT
+                    amount: {amount: '12.50', currency: EUR}
+                    counterparty: Maya Kovacs
+                    reference: Concert ticket
+                    status: COMPLETED
+                    relatedId: QRP-1D4E7A02
+                    createdAt: '2026-10-28T09:03:12Z'
+                  - txId: WTX-51B0E7D2
+                    type: P2P_OUT
+                    direction: DEBIT
+                    amount: {amount: '10.00', currency: EUR}
+                    counterparty: Maya Kovacs
+                    reference: Pizza on Friday
+                    status: COMPLETED
+                    relatedId: TRF-6A1C0E93
+                    createdAt: '2026-10-27T14:02:11Z'
+                  - txId: WTX-0C77D3A9
+                    type: TOPUP
+                    direction: CREDIT
+                    amount: {amount: '20.00', currency: EUR}
+                    counterparty: Card **** 4242
+                    reference: Wallet top-up
+                    status: COMPLETED
+                    relatedId: TOP-4B2E8C16
+                    createdAt: '2026-10-21T11:40:05Z'
+                  - txId: WTX-OPEN-0001
+                    type: TOPUP
+                    direction: CREDIT
+                    amount: {amount: '250.00', currency: EUR}
+                    counterparty: FinNova Bank
+                    reference: Opening balance (demo data)
+                    status: COMPLETED
+                    relatedId: null
+                    createdAt: '2026-10-19T10:00:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+
+  /wallets/lookup:
+    get:
+      tags: [P2P Transfer]
+      summary: Find the receiver of a transfer
+      operationId: lookupReceiver
+      description: |
+        Used by the confirm screen of the app ("Send 10.00 EUR to Maya Kovacs?").
+        `to` is the same text as in `POST /transfers`: a wallet ID, a phone
+        number or an e-mail. For a phone or an e-mail we look for the customer's
+        wallet in `currency`.
+      parameters:
+        - name: to
+          in: query
+          required: true
+          schema:
+            type: string
+          examples:
+            email:
+              summary: By e-mail
+              value: maya.kovacs@finnova.example
+            phone:
+              summary: By phone number
+              value: '+36301234567'
+            walletId:
+              summary: By wallet ID
+              value: WAL-DEMO0002
+        - name: currency
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Currency'
+          description: Wallet currency to look for (default EUR)
+      responses:
+        '200':
+          description: The receiver's wallet
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletLookup'
+              example:
+                walletId: WAL-DEMO0002
+                ownerName: Maya Kovacs
+                currency: EUR
+                status: ACTIVE
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/ReceiverNotFound'
+        '409':
+          $ref: '#/components/responses/ReceiverAmbiguous'
+
+  /transfers:
+    post:
+      tags: [P2P Transfer]
+      summary: Send money to another wallet
+      operationId: createTransfer
+      description: |
+        Sends money from one wallet to another FinNova wallet. The order is the
+        same as for a Week 5 payment (see `Wallet/docs/flows.md`, P2P transfer).
+
+        **1. Find the receiver.** `to` is a wallet ID (`WAL-...`), a phone number
+        (`+36301234567`, spaces are allowed) or an e-mail. For a phone or an
+        e-mail we use the customer's wallet in the sender's currency. An unknown
+        receiver gives `404`. No transfer is created.
+
+        **2. Rules.** Not your own wallet, both wallets `ACTIVE`, same currency
+        (`409` or `422`, no transfer is created).
+
+        **3. Risk check.** The same check as for Week 5 payments: enough balance,
+        within the wallet's daily limit (money sent today), and the fraud rule
+        (more than 5 payments from the wallet in 10 minutes).
+
+        **4a. Check failed.** The transfer is saved as `REJECTED` with the
+        `rejectionReason`, no money moves. The sender sees the try in the history.
+        The response is still `201`, like for a Week 5 payment.
+
+        **4b. Check passed.** In **one database transaction**: the sender is
+        debited, the receiver is credited, a `P2P_OUT` and a `P2P_IN` line are
+        added to the histories and the transfer is `COMPLETED`. So money is never
+        lost or created, and the balance can never go below 0.
+
+        **Idempotency.** Same as for payments: the same `Idempotency-Key` and body
+        again returns the first transfer with `200`, the same key with another
+        body returns `409`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTransferRequest'
+            examples:
+              byWalletId:
+                summary: Alex to Maya by wallet ID (completed)
+                value:
+                  fromWalletId: WAL-DEMO0001
+                  to: WAL-DEMO0002
+                  amount: {amount: '10.00', currency: EUR}
+                  note: Pizza on Friday
+              byEmail:
+                summary: Alex to Maya by e-mail
+                value:
+                  fromWalletId: WAL-DEMO0001
+                  to: maya.kovacs@finnova.example
+                  amount: {amount: '5.50', currency: EUR}
+                  note: Coffee
+              byPhone:
+                summary: Maya to Alex by phone number
+                value:
+                  fromWalletId: WAL-DEMO0002
+                  to: '+36300000000'
+                  amount: {amount: '2.00', currency: EUR}
+              insufficientFunds:
+                summary: Maya has only 40.00 EUR (rejected)
+                value:
+                  fromWalletId: WAL-DEMO0002
+                  to: WAL-DEMO0001
+                  amount: {amount: '100.00', currency: EUR}
+                  note: Too much
+              ownWallet:
+                summary: To your own wallet (422)
+                value:
+                  fromWalletId: WAL-DEMO0001
+                  to: alex.demo@finnova.example
+                  amount: {amount: '1.00', currency: EUR}
+      responses:
+        '200':
+          description: The same Idempotency-Key and body were sent before, this is the first result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '201':
+          description: |
+            The transfer was created. Check `status`: `COMPLETED` (money moved) or
+            `REJECTED` (risk check failed, no money moved).
+          headers:
+            Location:
+              schema:
+                type: string
+              example: /api/v1/transfers/TRF-6A1C0E93
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+              examples:
+                completed:
+                  summary: Completed
+                  value:
+                    transferId: TRF-6A1C0E93
+                    from: {walletId: WAL-DEMO0001, name: Alex Demo}
+                    to: {walletId: WAL-DEMO0002, name: Maya Kovacs}
+                    amount: {amount: '10.00', currency: EUR}
+                    note: Pizza on Friday
+                    status: COMPLETED
+                    riskCheck: {enoughBalance: true, withinLimit: true, fraudScore: 10, approved: true}
+                    rejectionReason: null
+                    createdAt: '2026-10-27T14:02:11Z'
+                rejected:
+                  summary: Rejected, not enough money
+                  value:
+                    transferId: TRF-0B7D2F45
+                    from: {walletId: WAL-DEMO0002, name: Maya Kovacs}
+                    to: {walletId: WAL-DEMO0001, name: Alex Demo}
+                    amount: {amount: '100.00', currency: EUR}
+                    note: Too much
+                    status: REJECTED
+                    riskCheck: {enoughBalance: false, withinLimit: true, fraudScore: 10, approved: false}
+                    rejectionReason: INSUFFICIENT_FUNDS
+                    createdAt: '2026-10-27T14:03:40Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: The sender's wallet or the receiver was not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 404
+                error: RECEIVER_NOT_FOUND
+                message: No FinNova customer has the email someone@example.com
+                timestamp: '2026-10-27T14:02:11Z'
+        '409':
+          description: |
+            A wallet is frozen (`WALLET_FROZEN`, `RECEIVER_WALLET_FROZEN`), two customers
+            have the phone number (`RECEIVER_AMBIGUOUS`) or the Idempotency-Key was
+            used for another transfer (`IDEMPOTENCY_KEY_REUSED`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 409
+                error: IDEMPOTENCY_KEY_REUSED
+                message: This Idempotency-Key was already used with a different request body
+                timestamp: '2026-10-27T14:02:11Z'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          description: Own wallet (`SAME_WALLET`) or a different currency (`CURRENCY_MISMATCH`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 422
+                error: SAME_WALLET
+                message: You cannot send money to your own wallet
+                timestamp: '2026-10-27T14:02:11Z'
+
+  /transfers/{transferId}:
+    get:
+      tags: [P2P Transfer]
+      summary: Get a transfer
+      operationId: getTransfer
+      parameters:
+        - name: transferId
+          in: path
+          required: true
+          schema:
+            type: string
+          example: TRF-6A1C0E93
+      responses:
+        '200':
+          description: The transfer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Transfer not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 404
+                error: TRANSFER_NOT_FOUND
+                message: Transfer TRF-XXXX does not exist
+                timestamp: '2026-10-27T14:02:11Z'
+
+  /qr-payments:
+    post:
+      tags: [QR Payment]
+      summary: Make a QR payment request (receiver)
+      operationId: createQrPayment
+      description: |
+        The receiver says how much they want. The answer has the signed text of
+        the QR code (`qrContent`) and the QR code as a PNG data URL (`qrImage`),
+        so the app can show it with `<img src="...">`. The code is valid for 10
+        minutes. Copy `qrContent` to try `POST /qr-payments/{qrId}/pay` below.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateQrRequest'
+            example:
+              walletId: WAL-DEMO0002
+              amount: {amount: '12.50', currency: EUR}
+              note: Concert ticket
+      responses:
+        '201':
+          description: The QR payment request, status PENDING
+          headers:
+            Location:
+              schema:
+                type: string
+              example: /api/v1/qr-payments/QR-7F3A9C21
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QrRequest'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+        '409':
+          description: The wallet is frozen
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 409
+                error: WALLET_FROZEN
+                message: This wallet is frozen and cannot receive money
+                timestamp: '2026-10-28T09:00:00Z'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          description: The amount is not in the wallet currency
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 422
+                error: CURRENCY_MISMATCH
+                message: The amount must be in the wallet currency (EUR)
+                timestamp: '2026-10-28T09:00:00Z'
+
+  /qr-payments/verify:
+    post:
+      tags: [QR Payment]
+      summary: Check a scanned QR code (payer)
+      operationId: verifyQrPayment
+      description: |
+        The payer's app sends the scanned text here before it shows the confirm
+        screen. Only the server knows the secret, so only the server can check
+        the signature. The answer shows who gets the money, the amount and the note.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyQrRequest'
+      responses:
+        '200':
+          description: The code is real and can be paid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QrRequest'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/QrNotFound'
+        '409':
+          $ref: '#/components/responses/QrNotPayable'
+        '422':
+          $ref: '#/components/responses/InvalidQr'
+
+  /qr-payments/{qrId}:
+    get:
+      tags: [QR Payment]
+      summary: Status of a QR payment request
+      operationId: getQrPayment
+      description: |
+        The receiver's page calls this every few seconds and shows "Paid" when
+        the status is `PAID`. A PENDING code whose 10 minutes are over is `EXPIRED`.
+      parameters:
+        - $ref: '#/components/parameters/QrId'
+      responses:
+        '200':
+          description: The QR payment request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QrRequest'
+              examples:
+                pending:
+                  summary: Waiting for the payer
+                  value:
+                    qrId: QR-7F3A9C21
+                    receiver: {walletId: WAL-DEMO0002, name: Maya Kovacs}
+                    amount: {amount: '12.50', currency: EUR}
+                    note: Concert ticket
+                    status: PENDING
+                    qrContent: FNQR|1|QR-7F3A9C21|WAL-DEMO0002|12.50|EUR|1792405860|9c1e5f0a7b2d48e6a3c0f9b1d2e4a6c8
+                    qrImage: data:image/png;base64,iVBORw0KGgo...
+                    expiresAt: '2026-10-28T09:10:00Z'
+                    secondsLeft: 412
+                    paidBy: null
+                    paidAt: null
+                    createdAt: '2026-10-28T09:00:00Z'
+                paid:
+                  summary: Paid
+                  value:
+                    qrId: QR-7F3A9C21
+                    receiver: {walletId: WAL-DEMO0002, name: Maya Kovacs}
+                    amount: {amount: '12.50', currency: EUR}
+                    note: Concert ticket
+                    status: PAID
+                    qrContent: null
+                    qrImage: null
+                    expiresAt: '2026-10-28T09:10:00Z'
+                    secondsLeft: 0
+                    paidBy: {walletId: WAL-DEMO0001, name: Alex Demo}
+                    paidAt: '2026-10-28T09:03:12Z'
+                    createdAt: '2026-10-28T09:00:00Z'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/QrNotFound'
+
+  /qr-payments/{qrId}/qr.png:
+    get:
+      tags: [QR Payment]
+      summary: The QR code as a PNG image
+      operationId: getQrImage
+      parameters:
+        - $ref: '#/components/parameters/QrId'
+      responses:
+        '200':
+          description: PNG image, only while the code can be paid
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/QrNotFound'
+        '409':
+          $ref: '#/components/responses/QrNotPayable'
+
+  /qr-payments/{qrId}/pay:
+    post:
+      tags: [QR Payment]
+      summary: Pay a scanned QR code (payer)
+      operationId: payQrPayment
+      description: |
+        **1. Check the code.** Format and HMAC signature (`422` if someone changed
+        the amount or anything else), the code must be the same as the request in
+        the database, still `PENDING` and not expired (`409`).
+
+        **2. Rules.** Not your own QR code, both wallets `ACTIVE`, same currency.
+
+        **3. Risk check.** The same as for transfers and Week 5 payments.
+
+        **4a. Rejected.** The try is saved as `REJECTED` with the reason, no money
+        moves and the QR code stays `PENDING` (the payer can top up and try again).
+
+        **4b. Approved.** In one database transaction: the payer is debited, the
+        receiver is credited, a `QR_PAY` and a `QR_RECEIVE` line are added and the
+        QR code becomes `PAID`. A second payment of the same code is refused.
+
+        **Idempotency.** A retry with the same `Idempotency-Key` gets the first
+        result (`200`), not "already paid".
+      parameters:
+        - $ref: '#/components/parameters/QrId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PayQrRequest'
+            example:
+              payerWalletId: WAL-DEMO0001
+              qrContent: FNQR|1|QR-7F3A9C21|WAL-DEMO0002|12.50|EUR|1792405860|9c1e5f0a7b2d48e6a3c0f9b1d2e4a6c8
+      responses:
+        '200':
+          description: The same Idempotency-Key and body were sent before, this is the first result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QrPayment'
+        '201':
+          description: The payment try. Check `status`, `COMPLETED` or `REJECTED`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QrPayment'
+              example:
+                paymentId: QRP-1D4E7A02
+                qrId: QR-7F3A9C21
+                from: {walletId: WAL-DEMO0001, name: Alex Demo}
+                to: {walletId: WAL-DEMO0002, name: Maya Kovacs}
+                amount: {amount: '12.50', currency: EUR}
+                note: Concert ticket
+                status: COMPLETED
+                riskCheck: {enoughBalance: true, withinLimit: true, fraudScore: 10, approved: true}
+                rejectionReason: null
+                createdAt: '2026-10-28T09:03:12Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/QrNotFound'
+        '409':
+          $ref: '#/components/responses/QrNotPayable'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/InvalidQr'
+
+  /qr-payments/{qrId}/cancel:
+    post:
+      tags: [QR Payment]
+      summary: Cancel a QR code (receiver)
+      operationId: cancelQrPayment
+      parameters:
+        - $ref: '#/components/parameters/QrId'
+      responses:
+        '200':
+          description: The request is CANCELLED and cannot be paid any more
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QrRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/QrNotFound'
+        '409':
+          $ref: '#/components/responses/QrNotPayable'
+
+  /chain/config:
+    get:
+      tags: [Blockchain]
+      summary: The chain, the contract and the operator (for MetaMask)
+      operationId: getChainConfig
+      description: |
+        Always `200`. `enabled` is false when the link is switched off on this
+        server, `available` is false when Ganache is not running or the contract
+        is not deployed (`reason` says what to do).
+      responses:
+        '200':
+          description: The configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChainConfig'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /wallets/{walletId}/chain:
+    get:
+      tags: [Blockchain]
+      summary: Link, balance in the contract, transfers not credited yet, last moves
+      operationId: getWalletChain
+      parameters:
+        - $ref: '#/components/parameters/WalletId'
+      responses:
+        '200':
+          description: The blockchain side of the wallet
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletChain'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+        '422':
+          $ref: '#/components/responses/ChainRuleBroken'
+
+  /wallets/{walletId}/chain-link/challenge:
+    post:
+      tags: [Blockchain]
+      summary: Get the message to sign in MetaMask (step 1 of linking)
+      operationId: createChainLinkChallenge
+      description: |
+        Returns a message with a one-time nonce, valid for 10 minutes. The
+        customer signs it with `personal_sign`. A new challenge replaces the old
+        one. Only EUR wallets can be linked, and an address can only be linked
+        to one wallet (`409 ADDRESS_ALREADY_LINKED`).
+      parameters:
+        - $ref: '#/components/parameters/WalletId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [address]
+              properties:
+                address:
+                  type: string
+                  example: '0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1'
+      responses:
+        '201':
+          description: The message to sign
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChainLinkChallenge'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+        '409':
+          $ref: '#/components/responses/ChainConflict'
+        '422':
+          $ref: '#/components/responses/ChainRuleBroken'
+
+  /wallets/{walletId}/chain-link:
+    post:
+      tags: [Blockchain]
+      summary: Link the address with the signed message (step 2 of linking)
+      operationId: linkChainAddress
+      description: |
+        The API recovers the signer from the signature. It must be the address
+        of the challenge (`422 INVALID_SIGNATURE`), the challenge must not be
+        expired (`409 CHALLENGE_EXPIRED`) and it can be used once
+        (`409 NO_CHALLENGE`). A new link replaces an old one.
+      parameters:
+        - $ref: '#/components/parameters/WalletId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [address, signature]
+              properties:
+                address:
+                  type: string
+                  example: '0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1'
+                signature:
+                  type: string
+                  description: The personal_sign signature of the challenge message (0x and 130 hex digits)
+      responses:
+        '200':
+          description: Linked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChainLink'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+        '409':
+          $ref: '#/components/responses/ChainConflict'
+        '422':
+          $ref: '#/components/responses/ChainRuleBroken'
+    delete:
+      tags: [Blockchain]
+      summary: Unlink the address
+      operationId: unlinkChainAddress
+      parameters:
+        - $ref: '#/components/parameters/WalletId'
+      responses:
+        '204':
+          description: Unlinked
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+
+  /wallets/{walletId}/chain/withdraw:
+    post:
+      tags: [Blockchain]
+      summary: Move EUR from the wallet to the blockchain
+      operationId: withdrawToChain
+      description: |
+        **1. Rules.** The wallet is linked (`409 NOT_LINKED`), `ACTIVE` and in EUR,
+        and the chain is reachable (`503 CHAIN_UNAVAILABLE`, nothing is booked).
+
+        **2. Risk check.** The same as for transfers: balance, daily limit and the
+        fraud rule. A rejected move is saved as `REJECTED` (`201`), no money moves.
+
+        **3. Reserve.** The wallet is debited and the move is `PENDING`.
+
+        **4a. Sent.** The operator calls `transfer(address, wei)` in the contract
+        (it first deposits a float of its own ETH if the float is too low). The
+        move becomes `COMPLETED` with the transaction hash and a `CHAIN_OUT` line
+        is added to the history.
+
+        **4b. Not sent.** The money goes back to the wallet, the move is `FAILED`
+        and a `CHAIN_OUT` line with `FAILED` is added (`502 OPERATOR_TX_FAILED`).
+
+        **Idempotency.** A retry with the same `Idempotency-Key` gets the first result (`200`).
+      parameters:
+        - $ref: '#/components/parameters/WalletId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount]
+              properties:
+                amount:
+                  $ref: '#/components/schemas/Money'
+            example:
+              amount: {amount: '20.00', currency: EUR}
+      responses:
+        '200':
+          description: The same Idempotency-Key and body were sent before, this is the first result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChainMove'
+        '201':
+          description: The move. Check `status`, `COMPLETED` or `REJECTED`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChainMove'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+        '409':
+          $ref: '#/components/responses/ChainConflict'
+        '422':
+          $ref: '#/components/responses/ChainRuleBroken'
+        '502':
+          $ref: '#/components/responses/ChainTxFailed'
+        '503':
+          $ref: '#/components/responses/ChainUnavailable'
+
+  /wallets/{walletId}/chain/deposit:
+    post:
+      tags: [Blockchain]
+      summary: Credit the wallet for a transfer to FinNova on the blockchain
+      operationId: depositFromChain
+      description: |
+        The customer first calls `transfer(operator, amount)` in the FinNova Bank
+        contract with MetaMask, then sends the transaction hash here. The API
+        reads the receipt from the chain and checks: mined and successful, a call
+        of the FinNova Bank contract with a `Transferred` event to the operator
+        (`422 CHAIN_TX_NOT_FOUND`, `CHAIN_TX_FAILED`, `NOT_A_BANK_TRANSFER`), sent
+        from the linked address (`422 NOT_YOUR_TRANSFER`) and mined after the
+        address was linked (`422 TRANSFER_BEFORE_LINK`). The ETH is converted
+        at the rate and rounded down to the cent. Each hash is credited once: the
+        same hash again returns the first move (`200`), for another wallet `409`.
+      parameters:
+        - $ref: '#/components/parameters/WalletId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [txHash]
+              properties:
+                txHash:
+                  type: string
+                  pattern: '^0x[0-9a-fA-F]{64}$'
+      responses:
+        '200':
+          description: This transaction was already credited to this wallet
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChainMove'
+        '201':
+          description: The wallet was credited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChainMove'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+        '409':
+          $ref: '#/components/responses/ChainConflict'
+        '422':
+          $ref: '#/components/responses/ChainRuleBroken'
+        '503':
+          $ref: '#/components/responses/ChainUnavailable'
+
+  /wallets/{walletId}/chain/moves/{moveId}:
+    get:
+      tags: [Blockchain]
+      summary: One move between the wallet and the blockchain
+      operationId: getChainMove
+      parameters:
+        - $ref: '#/components/parameters/WalletId'
+        - name: moveId
+          in: path
+          required: true
+          schema:
+            type: string
+          example: CHN-4B2E91A0
+      responses:
+        '200':
+          description: The move
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChainMove'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Move not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /assistant/ask:
+    post:
+      tags: [Assistant]
+      summary: Ask the FinNova assistant a question about the bank's policies
+      description: |
+        Retrieval Augmented Generation: the question is embedded with
+        `nomic-embed-text`, the 4 most similar chunks of the policy documents
+        are taken from ChromaDB, and `qwen3:4b-instruct` answers using only these chunks.
+        Every fact in the answer cites its source as `[n]`. If the documents do
+        not contain the answer, the assistant says so instead of guessing.
+        On a laptop an answer takes a few seconds.
+      operationId: askAssistant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssistantQuestion'
+            examples:
+              limit:
+                summary: Daily payment limit
+                value:
+                  question: 'What is the daily payment limit on my EUR account?'
+              qr:
+                summary: QR code validity
+                value:
+                  question: 'How long is a QR payment code valid?'
+              outOfScope:
+                summary: Not in the documents
+                value:
+                  question: 'Which stocks should I buy this year?'
+      responses:
+        '200':
+          description: The answer with the policy chunks it is based on
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssistantAnswer'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/AssistantUnavailable'
+
+  /assistant/status:
+    get:
+      tags: [Assistant]
+      summary: Check that Ollama, the models and the vector store are ready
+      operationId: assistantStatus
+      responses:
+        '200':
+          description: State of the assistant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssistantStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/AssistantUnavailable'
+
+  /gateway/webhook:
+    servers:
+      - url: /
+      - url: http://localhost:8000
+    post:
+      tags: [Top-up]
+      summary: Webhook, the card gateway tells us the result
+      operationId: gatewayWebhook
+      security: []
+      description: |
+        Called by the gateway, not by the app. There is no bearer token, instead the
+        body is signed with HMAC-SHA256 and a shared secret:
+
+        - Stripe: `Stripe-Signature: t=<unix time>,v1=<signature>` (secret `whsec_...`
+          from the Stripe CLI or dashboard). We check it with the Stripe library.
+        - Mock gateway: `Mock-Gateway-Signature` with the same format.
+
+        A missing or wrong signature, a changed body, or a signature older than 5
+        minutes gives `400 INVALID_SIGNATURE`. Then the amount and the wallet must
+        match the top-up (`422 EVENT_MISMATCH` otherwise).
+
+        | Stripe event | Mock event | What we do |
+        | --- | --- | --- |
+        | `checkout.session.completed` (paid) | `payment.succeeded` | top-up `SUCCEEDED`, wallet credited |
+        | `payment_intent.payment_failed` | `payment.attempt_failed` | failed try saved, top-up stays open |
+        | `checkout.session.expired` | `payment.canceled` | top-up `FAILED`, no money moves |
+
+        Every event is booked only once, even if the gateway sends it again
+        (`200` with `duplicate: true`). Other event types are answered with `200`
+        and ignored. You cannot easily call this from Swagger, you need the secret.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: A Stripe event or a mock gateway event
+      responses:
+        '200':
+          description: Event received
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  received:
+                    type: boolean
+                    example: true
+                  duplicate:
+                    type: boolean
+                    description: Only there if the event was already booked before
+                    example: true
+        '400':
+          description: Signature missing or wrong, or not a valid event
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 400
+                error: INVALID_SIGNATURE
+                message: The webhook signature is missing or wrong
+                timestamp: '2026-10-19T10:21:00Z'
+        '404':
+          description: No top-up with this ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: The amount or the wallet in the event does not match the top-up
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 422
+                error: EVENT_MISMATCH
+                message: The amount or wallet in the event does not match the top-up
+                timestamp: '2026-10-19T10:21:00Z'
+
+  /mock-gateway/checkout/{intentId}/pay:
+    servers:
+      - url: http://localhost:8000
+    post:
+      tags: [Mock Gateway]
+      summary: Pay a mock checkout with a test card
+      operationId: payMockCheckout
+      security: []
+      description: |
+        This is what the mock checkout page sends. `intentId` is the last part of
+        the `checkoutUrl`. The gateway checks the card and then calls our webhook.
+        A declined card leaves the checkout open, so another card can be tried.
+      parameters:
+        - $ref: '#/components/parameters/IntentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CardPaymentRequest'
+            examples:
+              success:
+                summary: Test card that succeeds
+                value: {cardNumber: '4242 4242 4242 4242', expiry: '12/30', cvc: '123'}
+              declined:
+                summary: Test card that is declined
+                value: {cardNumber: '4000 0000 0000 0002', expiry: '12/30', cvc: '123'}
+              noFunds:
+                summary: Test card without enough money
+                value: {cardNumber: '4000 0000 0000 9995', expiry: '12/30', cvc: '123'}
+      responses:
+        '200':
+          description: The card was processed (succeeded or declined)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CardPaymentResult'
+              examples:
+                succeeded:
+                  summary: Succeeded
+                  value:
+                    intentId: mock_5b1e0c2a9d7f4e31
+                    status: succeeded
+                    cardLast4: '4242'
+                    failureCode: null
+                    redirectUrl: http://localhost:8000/app/dashboard?wallet=WAL-DEMO0001&topup=TOP-5B1E0C2A
+                declined:
+                  summary: Declined
+                  value:
+                    intentId: mock_5b1e0c2a9d7f4e31
+                    status: failed
+                    cardLast4: '0002'
+                    failureCode: card_declined
+                    redirectUrl: null
+        '400':
+          description: The card details are wrong, or the card is not one of the test cards
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                status: 400
+                error: VALIDATION_ERROR
+                message: 'cardNumber: not a valid card number'
+                timestamp: '2026-10-19T10:21:00Z'
+        '404':
+          $ref: '#/components/responses/IntentNotFound'
+        '409':
+          $ref: '#/components/responses/IntentAlreadyProcessed'
+
+  /mock-gateway/checkout/{intentId}/cancel:
+    servers:
+      - url: http://localhost:8000
+    post:
+      tags: [Mock Gateway]
+      summary: Cancel a mock checkout
+      operationId: cancelMockCheckout
+      security: []
+      description: The customer goes back without paying. The top-up becomes `FAILED`.
+      parameters:
+        - $ref: '#/components/parameters/IntentId'
+      responses:
+        '200':
+          description: Checkout cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  intentId:
+                    type: string
+                  status:
+                    type: string
+                    example: canceled
+                  redirectUrl:
+                    type: string
+        '404':
+          $ref: '#/components/responses/IntentNotFound'
+        '409':
+          $ref: '#/components/responses/IntentAlreadyProcessed'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Locally the demo token `finnova-demo-token`. The cloud deployment has its own token (FINNOVA_TOKEN).
+
+  parameters:
+    WalletId:
+      name: walletId
+      in: path
+      required: true
+      description: ID of the wallet
+      schema:
+        type: string
+      example: WAL-DEMO0001
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: A unique value for each new transfer or payment, for example a UUID
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 64
+      example: 3f1c2a7e-5b8d-4c11-9a0e-6d2f4b7c8e10
+    QrId:
+      name: qrId
+      in: path
+      required: true
+      description: ID of the QR payment request (field 3 of the QR content)
+      schema:
+        type: string
+      example: QR-7F3A9C21
+    IntentId:
+      name: intentId
+      in: path
+      required: true
+      description: ID of the mock checkout (the last part of the checkoutUrl)
+      schema:
+        type: string
+      example: mock_5b1e0c2a9d7f4e31
+
+  schemas:
+    # ---------- value objects (shared) ----------
+    Money:
+      type: object
+      description: Value object from the domain model. An amount with its currency.
+      required: [amount, currency]
+      properties:
+        amount:
+          type: string
+          pattern: '^[0-9]{1,12}\.[0-9]{2}$'
+          description: Decimal number as a string with exactly 2 decimals
+          example: '25.00'
+        currency:
+          $ref: '#/components/schemas/Currency'
+    Currency:
+      type: string
+      enum: [EUR, HUF]
+      example: EUR
+
+    # ---------- Customer Onboarding context ----------
+    PersonalDetails:
+      type: object
+      required: [firstName, lastName, dateOfBirth, nationality]
+      properties:
+        firstName:
+          type: string
+          minLength: 1
+          maxLength: 50
+          example: Maya
+        lastName:
+          type: string
+          minLength: 1
+          maxLength: 50
+          example: Kovacs
+        dateOfBirth:
+          type: string
+          format: date
+          example: '1998-04-17'
+        nationality:
+          type: string
+          description: ISO 3166 country code (2 letters)
+          pattern: '^[A-Z]{2}$'
+          example: HU
+    ContactInfo:
+      type: object
+      required: [email, phoneNumber]
+      properties:
+        email:
+          type: string
+          format: email
+          example: maya.kovacs@example.com
+        phoneNumber:
+          type: string
+          description: International format starting with +
+          pattern: '^\+[0-9]{8,15}$'
+          example: '+36301234567'
+    Address:
+      type: object
+      required: [street, city, postalCode, country]
+      properties:
+        street:
+          type: string
+          example: Pazmany Peter setany 1/A
+        city:
+          type: string
+          example: Budapest
+        postalCode:
+          type: string
+          example: '1117'
+        country:
+          type: string
+          pattern: '^[A-Z]{2}$'
+          example: HU
+    IdentityDocumentRequest:
+      type: object
+      required: [documentType, documentNumber, expiryDate]
+      properties:
+        documentType:
+          type: string
+          enum: [PASSPORT, ID_CARD]
+        documentNumber:
+          type: string
+          minLength: 5
+          maxLength: 20
+          example: '123456AB'
+        expiryDate:
+          type: string
+          format: date
+          example: '2031-06-30'
+    IdentityDocument:
+      type: object
+      required: [documentType, documentNumber, expiryDate]
+      properties:
+        documentType:
+          type: string
+          enum: [PASSPORT, ID_CARD]
+        documentNumber:
+          type: string
+          description: Masked, only the last 4 characters are shown
+          example: '****56AB'
+        expiryDate:
+          type: string
+          format: date
+          example: '2031-06-30'
+    CustomerStatus:
+      type: string
+      enum: [REGISTERED, VERIFIED, DECLINED, ACTIVE]
+      description: |
+        REGISTERED = signed up, KYC not done. VERIFIED = KYC approved.
+        DECLINED = KYC declined. ACTIVE = has at least one account.
+    CreateCustomerRequest:
+      type: object
+      required: [personalDetails, contactInfo, address, identityDocument]
+      properties:
+        personalDetails:
+          $ref: '#/components/schemas/PersonalDetails'
+        contactInfo:
+          $ref: '#/components/schemas/ContactInfo'
+        address:
+          $ref: '#/components/schemas/Address'
+        identityDocument:
+          $ref: '#/components/schemas/IdentityDocumentRequest'
+    Customer:
+      type: object
+      description: Customer aggregate root
+      required: [customerId, status, personalDetails, contactInfo, address, identityDocument, registeredAt]
+      properties:
+        customerId:
+          type: string
+          example: CUS-7F3A91B2
+        status:
+          $ref: '#/components/schemas/CustomerStatus'
+        personalDetails:
+          $ref: '#/components/schemas/PersonalDetails'
+        contactInfo:
+          $ref: '#/components/schemas/ContactInfo'
+        address:
+          $ref: '#/components/schemas/Address'
+        identityDocument:
+          $ref: '#/components/schemas/IdentityDocument'
+        registeredAt:
+          type: string
+          format: date-time
+          example: '2026-10-12T10:15:00Z'
+
+    # ---------- Accounts context ----------
+    AccountType:
+      type: string
+      enum: [CURRENT, SAVINGS]
+    OpenAccountRequest:
+      type: object
+      required: [customerId, accountType, currency]
+      properties:
+        customerId:
+          type: string
+          example: CUS-DEMO0001
+        accountType:
+          $ref: '#/components/schemas/AccountType'
+        currency:
+          $ref: '#/components/schemas/Currency'
+    Account:
+      type: object
+      description: Account aggregate root
+      required: [accountId, customerId, iban, accountType, balance, dailyLimit, openedAt]
+      properties:
+        accountId:
+          type: string
+          example: ACC-DEMO0001
+        customerId:
+          type: string
+          example: CUS-DEMO0001
+        iban:
+          type: string
+          example: HU94999000100000000000000001
+        accountType:
+          $ref: '#/components/schemas/AccountType'
+        balance:
+          $ref: '#/components/schemas/Money'
+        dailyLimit:
+          $ref: '#/components/schemas/Money'
+        openedAt:
+          type: string
+          format: date-time
+          example: '2026-10-12T10:16:00Z'
+    LedgerEntry:
+      type: object
+      description: One booking on an account (entity inside the Account aggregate)
+      required: [entryId, accountId, paymentId, direction, amount, reference, bookedAt]
+      properties:
+        entryId:
+          type: string
+          example: TRX-2B7E90A4
+        accountId:
+          type: string
+          example: ACC-DEMO0001
+        paymentId:
+          type: string
+          nullable: true
+          description: The payment that caused this entry. null for the demo opening deposit.
+          example: PAY-5E0B7A13
+        direction:
+          type: string
+          enum: [DEBIT, CREDIT]
+        amount:
+          $ref: '#/components/schemas/Money'
+        reference:
+          type: string
+          example: Rent contribution
+        bookedAt:
+          type: string
+          format: date-time
+          example: '2026-10-12T10:20:00Z'
+    TransactionPage:
+      type: object
+      required: [accountId, page, size, totalItems, items]
+      properties:
+        accountId:
+          type: string
+          example: ACC-DEMO0001
+        page:
+          type: integer
+          example: 1
+        size:
+          type: integer
+          example: 20
+        totalItems:
+          type: integer
+          example: 2
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/LedgerEntry'
+
+    # ---------- Payments context ----------
+    Beneficiary:
+      type: object
+      description: Value object. The person who receives the money.
+      required: [name, iban]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 70
+          example: Jonas Weber
+        iban:
+          type: string
+          description: Must have a valid IBAN checksum. Spaces are allowed.
+          example: DE89370400440532013000
+    CreatePaymentRequest:
+      type: object
+      required: [sourceAccountId, beneficiary, amount, reference]
+      properties:
+        sourceAccountId:
+          type: string
+          example: ACC-DEMO0001
+        beneficiary:
+          $ref: '#/components/schemas/Beneficiary'
+        amount:
+          $ref: '#/components/schemas/Money'
+        reference:
+          type: string
+          minLength: 1
+          maxLength: 140
+          example: Rent contribution
+    PaymentStatus:
+      type: string
+      enum: [SUBMITTED, APPROVED, REJECTED, SETTLED]
+      description: |
+        SUBMITTED -> APPROVED -> SETTLED when everything is fine,
+        SUBMITTED -> REJECTED when the risk check fails.
+        The API returns the final status (SETTLED or REJECTED).
+    RiskCheckResult:
+      type: object
+      description: Value object with the result of the balance, limit and fraud check
+      required: [enoughBalance, withinLimit, fraudScore, approved]
+      properties:
+        enoughBalance:
+          type: boolean
+        withinLimit:
+          type: boolean
+        fraudScore:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: 70 or higher counts as suspicious
+          example: 10
+        approved:
+          type: boolean
+    Receipt:
+      type: object
+      nullable: true
+      description: Only set when the payment is SETTLED, otherwise null
+      required: [receiptId, settlementRef, issuedAt]
+      properties:
+        receiptId:
+          type: string
+          example: RCP-0A4F6E21
+        settlementRef:
+          type: string
+          description: INTERNAL-... for transfers inside FinNova, NPN-... for the payment network
+          example: NPN-3C9E1F07
+        issuedAt:
+          type: string
+          format: date-time
+    Payment:
+      type: object
+      description: Payment aggregate root
+      required: [paymentId, sourceAccountId, beneficiary, amount, reference, status, riskCheck, rejectionReason, receipt, createdAt]
+      properties:
+        paymentId:
+          type: string
+          example: PAY-5E0B7A13
+        sourceAccountId:
+          type: string
+          example: ACC-DEMO0001
+        beneficiary:
+          $ref: '#/components/schemas/Beneficiary'
+        amount:
+          $ref: '#/components/schemas/Money'
+        reference:
+          type: string
+          example: Rent contribution
+        status:
+          $ref: '#/components/schemas/PaymentStatus'
+        riskCheck:
+          $ref: '#/components/schemas/RiskCheckResult'
+        rejectionReason:
+          type: string
+          nullable: true
+          enum: [INSUFFICIENT_FUNDS, DAILY_LIMIT_EXCEEDED, FRAUD_SUSPECTED, null]
+          description: Only set when status is REJECTED
+        receipt:
+          $ref: '#/components/schemas/Receipt'
+        createdAt:
+          type: string
+          format: date-time
+
+    # ---------- Wallet context ----------
+    CreateWalletRequest:
+      type: object
+      required: [customerId, currency]
+      properties:
+        customerId:
+          type: string
+          example: CUS-DEMO0003
+        currency:
+          $ref: '#/components/schemas/Currency'
+    Wallet:
+      type: object
+      properties:
+        walletId:
+          type: string
+          example: WAL-DEMO0001
+        customerId:
+          type: string
+          example: CUS-DEMO0001
+        ownerName:
+          type: string
+          example: Alex Demo
+        balance:
+          $ref: '#/components/schemas/Money'
+        dailyLimit:
+          $ref: '#/components/schemas/Money'
+        status:
+          type: string
+          enum: [ACTIVE, FROZEN]
+        createdAt:
+          type: string
+          format: date-time
+    StartTopupRequest:
+      type: object
+      required: [amount]
+      properties:
+        amount:
+          $ref: '#/components/schemas/Money'
+    Topup:
+      type: object
+      properties:
+        topupId:
+          type: string
+          example: TOP-5B1E0C2A
+        walletId:
+          type: string
+          example: WAL-DEMO0001
+        amount:
+          $ref: '#/components/schemas/Money'
+        status:
+          type: string
+          enum: [CREATED, SUCCEEDED, FAILED]
+        gateway:
+          type: string
+          enum: [stripe, mock]
+        checkoutUrl:
+          type: string
+          nullable: true
+          description: Where the customer pays. Only set while the status is CREATED.
+        cardLast4:
+          type: string
+          nullable: true
+          example: '4242'
+        failureReason:
+          type: string
+          nullable: true
+          description: Code from the gateway, for example card_declined, canceled, checkout_expired
+          example: null
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    CardPaymentRequest:
+      type: object
+      required: [cardNumber, expiry, cvc]
+      properties:
+        cardNumber:
+          type: string
+          description: Card number, spaces are allowed
+          example: 4242 4242 4242 4242
+        expiry:
+          type: string
+          description: MM/YY
+          example: '12/30'
+        cvc:
+          type: string
+          example: '123'
+    CardPaymentResult:
+      type: object
+      properties:
+        intentId:
+          type: string
+        status:
+          type: string
+          enum: [succeeded, failed]
+        cardLast4:
+          type: string
+        failureCode:
+          type: string
+          nullable: true
+          description: card_declined or insufficient_funds
+        redirectUrl:
+          type: string
+          nullable: true
+          description: Back to the web app, only after a successful payment
+
+    # ---------- errors ----------
+    # ---------- Wallet context: payment history ----------
+    WalletTransaction:
+      type: object
+      required: [txId, type, direction, amount, counterparty, reference, status, relatedId, createdAt]
+      properties:
+        txId:
+          type: string
+          example: WTX-51B0E7D2
+        type:
+          type: string
+          enum: [TOPUP, P2P_OUT, P2P_IN, QR_PAY, QR_RECEIVE, CHAIN_OUT, CHAIN_IN]
+        direction:
+          type: string
+          enum: [DEBIT, CREDIT]
+        amount:
+          $ref: '#/components/schemas/Money'
+        counterparty:
+          type: string
+          description: The other person, or the card for a top-up
+          example: Maya Kovacs
+        reference:
+          type: string
+          description: The note of the payment
+          example: Pizza on Friday
+        status:
+          type: string
+          enum: [COMPLETED, FAILED, REJECTED]
+          description: Only COMPLETED lines changed the balance
+        relatedId:
+          type: string
+          nullable: true
+          description: The top-up (TOP-), transfer (TRF-), QR payment (QRP-) or blockchain move (CHN-) of this line
+          example: TRF-6A1C0E93
+        createdAt:
+          type: string
+          format: date-time
+    WalletTransactionPage:
+      type: object
+      required: [walletId, page, size, totalItems, totalPages, items]
+      properties:
+        walletId:
+          type: string
+          example: WAL-DEMO0001
+        page:
+          type: integer
+          example: 1
+        size:
+          type: integer
+          example: 20
+        totalItems:
+          type: integer
+          example: 4
+        totalPages:
+          type: integer
+          example: 1
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/WalletTransaction'
+
+    # ---------- Wallet context: P2P transfers ----------
+    WalletLookup:
+      type: object
+      required: [walletId, ownerName, currency, status]
+      properties:
+        walletId:
+          type: string
+          example: WAL-DEMO0002
+        ownerName:
+          type: string
+          example: Maya Kovacs
+        currency:
+          $ref: '#/components/schemas/Currency'
+        status:
+          type: string
+          enum: [ACTIVE, FROZEN]
+    CreateTransferRequest:
+      type: object
+      required: [fromWalletId, to, amount]
+      properties:
+        fromWalletId:
+          type: string
+          example: WAL-DEMO0001
+        to:
+          type: string
+          description: The receiver, as a wallet ID (`WAL-...`), a phone number (`+36...`) or an e-mail
+          example: maya.kovacs@finnova.example
+        amount:
+          $ref: '#/components/schemas/Money'
+        note:
+          type: string
+          maxLength: 140
+          description: Shown in both histories. Default `P2P transfer`
+          example: Pizza on Friday
+    WalletParty:
+      type: object
+      required: [walletId, name]
+      properties:
+        walletId:
+          type: string
+          example: WAL-DEMO0002
+        name:
+          type: string
+          example: Maya Kovacs
+    Transfer:
+      type: object
+      description: Transfer aggregate root (Wallet context)
+      required: [transferId, from, to, amount, note, status, riskCheck, rejectionReason, createdAt]
+      properties:
+        transferId:
+          type: string
+          example: TRF-6A1C0E93
+        from:
+          $ref: '#/components/schemas/WalletParty'
+        to:
+          $ref: '#/components/schemas/WalletParty'
+        amount:
+          $ref: '#/components/schemas/Money'
+        note:
+          type: string
+          example: Pizza on Friday
+        status:
+          type: string
+          enum: [COMPLETED, REJECTED]
+        riskCheck:
+          $ref: '#/components/schemas/RiskCheckResult'
+        rejectionReason:
+          type: string
+          nullable: true
+          enum: [INSUFFICIENT_FUNDS, DAILY_LIMIT_EXCEEDED, FRAUD_SUSPECTED, null]
+          description: Only set when status is REJECTED
+        createdAt:
+          type: string
+          format: date-time
+
+    # ---------- Wallet context: QR payments ----------
+    CreateQrRequest:
+      type: object
+      required: [walletId, amount]
+      properties:
+        walletId:
+          type: string
+          description: The wallet that receives the money
+          example: WAL-DEMO0002
+        amount:
+          $ref: '#/components/schemas/Money'
+        note:
+          type: string
+          maxLength: 140
+          description: Shown to the payer and in both histories. Default `QR payment`
+          example: Concert ticket
+    QrRequest:
+      type: object
+      description: QR payment request (Wallet context)
+      required: [qrId, receiver, amount, note, status, qrContent, qrImage, expiresAt, secondsLeft, paidBy, paidAt, createdAt]
+      properties:
+        qrId:
+          type: string
+          example: QR-7F3A9C21
+        receiver:
+          $ref: '#/components/schemas/WalletParty'
+        amount:
+          $ref: '#/components/schemas/Money'
+        note:
+          type: string
+          example: Concert ticket
+        status:
+          type: string
+          enum: [PENDING, PAID, EXPIRED, CANCELLED]
+        qrContent:
+          type: string
+          nullable: true
+          description: The signed text inside the QR code. Only while PENDING
+          example: FNQR|1|QR-7F3A9C21|WAL-DEMO0002|12.50|EUR|1792405860|9c1e5f0a7b2d48e6a3c0f9b1d2e4a6c8
+        qrImage:
+          type: string
+          nullable: true
+          description: The QR code as a PNG data URL. Only while PENDING
+          example: data:image/png;base64,iVBORw0KGgo...
+        expiresAt:
+          type: string
+          format: date-time
+        secondsLeft:
+          type: integer
+          description: Seconds until the code expires, counted by the server
+          example: 412
+        paidBy:
+          allOf:
+            - $ref: '#/components/schemas/WalletParty'
+          nullable: true
+        paidAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+    VerifyQrRequest:
+      type: object
+      required: [qrContent]
+      properties:
+        qrContent:
+          type: string
+          example: FNQR|1|QR-7F3A9C21|WAL-DEMO0002|12.50|EUR|1792405860|9c1e5f0a7b2d48e6a3c0f9b1d2e4a6c8
+    PayQrRequest:
+      type: object
+      required: [payerWalletId, qrContent]
+      properties:
+        payerWalletId:
+          type: string
+          example: WAL-DEMO0001
+        qrContent:
+          type: string
+          description: The text from the QR code, exactly as scanned
+          example: FNQR|1|QR-7F3A9C21|WAL-DEMO0002|12.50|EUR|1792405860|9c1e5f0a7b2d48e6a3c0f9b1d2e4a6c8
+    QrPayment:
+      type: object
+      description: One try to pay a QR code
+      required: [paymentId, qrId, from, to, amount, note, status, riskCheck, rejectionReason, createdAt]
+      properties:
+        paymentId:
+          type: string
+          example: QRP-1D4E7A02
+        qrId:
+          type: string
+          example: QR-7F3A9C21
+        from:
+          $ref: '#/components/schemas/WalletParty'
+        to:
+          $ref: '#/components/schemas/WalletParty'
+        amount:
+          $ref: '#/components/schemas/Money'
+        note:
+          type: string
+        status:
+          type: string
+          enum: [COMPLETED, REJECTED]
+        riskCheck:
+          $ref: '#/components/schemas/RiskCheckResult'
+        rejectionReason:
+          type: string
+          nullable: true
+          enum: [INSUFFICIENT_FUNDS, DAILY_LIMIT_EXCEEDED, FRAUD_SUSPECTED, null]
+        createdAt:
+          type: string
+          format: date-time
+
+    EthAmount:
+      type: object
+      description: An amount in ETH, with its value in EUR at the demo rate
+      properties:
+        wei:
+          type: string
+          example: '10000000000000000'
+        eth:
+          type: string
+          example: '0.01'
+        value:
+          $ref: '#/components/schemas/Money'
+    ChainConfig:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        available:
+          type: boolean
+        reason:
+          type: string
+          nullable: true
+          example: null
+        rate:
+          type: object
+          properties:
+            currency: {type: string, example: EUR}
+            perEth: {type: string, example: '2000.00'}
+        network: {type: string, nullable: true, example: Ganache Local}
+        chainId: {type: integer, nullable: true, example: 1337}
+        contract: {type: string, nullable: true, example: '0xe78A0F7E598Cc8b0Bb87894B0F60dD2a88d6a8Ab'}
+        operator: {type: string, nullable: true, example: '0x1dF62f291b2E969fB0849d99D9Ce41e2F137006e'}
+        rpcUrl: {type: string, nullable: true, example: 'http://127.0.0.1:8545'}
+    ChainLinkChallenge:
+      type: object
+      properties:
+        walletId: {type: string, example: WAL-DEMO0001}
+        address: {type: string, example: '0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1'}
+        message:
+          type: string
+          description: The text to sign with personal_sign
+        expiresAt: {type: string, format: date-time}
+    ChainLink:
+      type: object
+      properties:
+        walletId: {type: string, example: WAL-DEMO0001}
+        address: {type: string, example: '0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1'}
+        linkedAt: {type: string, format: date-time}
+    ChainMove:
+      type: object
+      description: One move of money between the wallet and the contract
+      properties:
+        moveId: {type: string, example: CHN-4B2E91A0}
+        walletId: {type: string, example: WAL-DEMO0001}
+        direction:
+          type: string
+          enum: [TO_CHAIN, FROM_CHAIN]
+        amount:
+          $ref: '#/components/schemas/Money'
+        eth: {type: string, example: '0.01'}
+        amountWei: {type: string, example: '10000000000000000'}
+        rate:
+          type: object
+          properties:
+            currency: {type: string, example: EUR}
+            perEth: {type: string, example: '2000.00'}
+        address: {type: string, example: '0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1'}
+        txHash: {type: string, nullable: true}
+        status:
+          type: string
+          enum: [PENDING, COMPLETED, FAILED, REJECTED]
+        failureReason:
+          type: string
+          nullable: true
+          description: The risk check reason (REJECTED) or the chain error (FAILED)
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    WalletChain:
+      type: object
+      properties:
+        walletId: {type: string, example: WAL-DEMO0001}
+        linked: {type: boolean}
+        address: {type: string, nullable: true}
+        linkedAt: {type: string, nullable: true, format: date-time}
+        chainAvailable: {type: boolean}
+        chainError: {type: string, nullable: true}
+        onChainBalance:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/EthAmount'
+        uncredited:
+          type: array
+          description: Transfers from the linked address to the operator that are not credited yet
+          items:
+            allOf:
+              - $ref: '#/components/schemas/EthAmount'
+              - type: object
+                properties:
+                  txHash: {type: string}
+                  blockNumber: {type: integer}
+        moves:
+          type: array
+          description: The last 10 moves, newest first
+          items:
+            $ref: '#/components/schemas/ChainMove'
+
+    AssistantQuestion:
+      type: object
+      required: [question]
+      properties:
+        question:
+          type: string
+          minLength: 1
+          maxLength: 500
+          example: 'What is the daily payment limit on my EUR account?'
+    AssistantSource:
+      type: object
+      properties:
+        number:
+          type: integer
+          description: The number the answer uses to cite this chunk, as [n]
+          example: 1
+        document:
+          type: string
+          example: Payments and Bank Transfers
+        section:
+          type: string
+          example: Daily payment limits
+        file:
+          type: string
+          example: 02-payments-and-transfers.md
+        relevance:
+          type: number
+          description: Cosine similarity between the question and the chunk (1 = best)
+          example: 0.82
+        cited:
+          type: boolean
+          description: true if the answer cites this chunk
+        excerpt:
+          type: string
+          description: The start of the chunk text
+    AssistantAnswer:
+      type: object
+      properties:
+        question:
+          type: string
+        answer:
+          type: string
+          example: 'Each EUR account has a daily limit of 2,000.00 EUR for outgoing payments [1].'
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/AssistantSource'
+        model:
+          type: string
+          example: qwen3:4b-instruct
+        durationMs:
+          type: integer
+          example: 3200
+    AssistantStatus:
+      type: object
+      properties:
+        llmModel:
+          type: string
+          example: qwen3:4b-instruct
+        embeddingModel:
+          type: string
+          example: nomic-embed-text
+        ollamaUrl:
+          type: string
+          example: http://localhost:11434
+        ollamaRunning:
+          type: boolean
+        modelsInstalled:
+          type: object
+          additionalProperties:
+            type: boolean
+          example:
+            'qwen3:4b-instruct': true
+            nomic-embed-text: true
+        vectorStore:
+          type: object
+          nullable: true
+          description: When and from what the vector store was built (null before the first build)
+        vectorStoreUpToDate:
+          type: boolean
+    Error:
+      type: object
+      required: [status, error, message, timestamp]
+      properties:
+        status:
+          type: integer
+          example: 400
+        error:
+          type: string
+          description: Short code that a program can check
+          example: VALIDATION_ERROR
+        message:
+          type: string
+          description: Explanation for a human
+          example: 'beneficiary.iban: invalid IBAN checksum'
+        timestamp:
+          type: string
+          format: date-time
+          example: '2026-10-12T10:15:00Z'
+
+  responses:
+    ChainRuleBroken:
+      description: |
+        A blockchain rule is broken: `CURRENCY_NOT_SUPPORTED`, `CURRENCY_MISMATCH`,
+        `INVALID_SIGNATURE`, `NOT_YOUR_TRANSFER`, `NOT_A_BANK_TRANSFER`,
+        `CHAIN_TX_NOT_FOUND`, `CHAIN_TX_FAILED`, `TRANSFER_BEFORE_LINK` or `AMOUNT_TOO_SMALL`
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 422
+            error: NOT_YOUR_TRANSFER
+            message: This transfer was not sent from the address linked to this wallet
+            timestamp: '2026-11-09T10:15:00Z'
+    ChainConflict:
+      description: |
+        `NOT_LINKED`, `WALLET_FROZEN`, `ADDRESS_ALREADY_LINKED`, `NO_CHALLENGE`,
+        `CHALLENGE_EXPIRED`, `TX_ALREADY_USED` or `IDEMPOTENCY_KEY_REUSED`
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 409
+            error: NOT_LINKED
+            message: Link an Ethereum address to this wallet first
+            timestamp: '2026-11-09T10:15:00Z'
+    ChainTxFailed:
+      description: The operator's transaction failed, the wallet was not charged (`OPERATOR_TX_FAILED`, `OPERATOR_FUNDS_LOW`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    ChainUnavailable:
+      description: Ganache is not running or the contract is not deployed (`CHAIN_UNAVAILABLE`), or the link is off (`CHAIN_DISABLED`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 503
+            error: CHAIN_UNAVAILABLE
+            message: The blockchain node at http://127.0.0.1:8545 cannot be reached (run cd Blockchain/dapp && npm run chain)
+            timestamp: '2026-11-09T10:15:00Z'
+    BadRequest:
+      description: The request has missing or invalid fields
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 400
+            error: VALIDATION_ERROR
+            message: 'contactInfo.email: not a valid e-mail address'
+            timestamp: '2026-10-12T10:15:00Z'
+    Unauthorized:
+      description: Bearer token missing or wrong
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 401
+            error: UNAUTHORIZED
+            message: Missing or invalid bearer token
+            timestamp: '2026-10-12T10:15:00Z'
+    AccountNotFound:
+      description: Account not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 404
+            error: ACCOUNT_NOT_FOUND
+            message: Account ACC-XXXX does not exist
+            timestamp: '2026-10-12T10:15:00Z'
+    UnsupportedMediaType:
+      description: The body is not JSON
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 415
+            error: UNSUPPORTED_MEDIA_TYPE
+            message: 'Content-Type must be application/json'
+            timestamp: '2026-10-12T10:15:00Z'
+    WalletNotFound:
+      description: Wallet not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 404
+            error: WALLET_NOT_FOUND
+            message: Wallet WAL-XXXX does not exist
+            timestamp: '2026-10-19T10:15:00Z'
+    ReceiverNotFound:
+      description: No wallet found for the receiver
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 404
+            error: RECEIVER_NOT_FOUND
+            message: The customer with the email ben.nagy@finnova.example has no EUR wallet
+            timestamp: '2026-10-27T14:02:11Z'
+    ReceiverAmbiguous:
+      description: More than one customer has this phone number
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 409
+            error: RECEIVER_AMBIGUOUS
+            message: More than one customer has this phone number, use the e-mail or the wallet ID
+            timestamp: '2026-10-27T14:02:11Z'
+    QrNotFound:
+      description: QR payment request not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 404
+            error: QR_NOT_FOUND
+            message: QR payment request QR-XXXX does not exist
+            timestamp: '2026-10-28T09:03:12Z'
+    QrNotPayable:
+      description: |
+        The code cannot be paid any more: `QR_ALREADY_PAID`, `QR_EXPIRED` or
+        `QR_CANCELLED`. For pay also `WALLET_FROZEN`, `RECEIVER_WALLET_FROZEN` or
+        `IDEMPOTENCY_KEY_REUSED`
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 409
+            error: QR_ALREADY_PAID
+            message: This QR code was already paid
+            timestamp: '2026-10-28T09:03:40Z'
+    InvalidQr:
+      description: |
+        Not our QR code (`INVALID_QR`), the content was changed (`INVALID_QR_SIGNATURE`),
+        or for pay: own QR code (`SAME_WALLET`) or a different currency (`CURRENCY_MISMATCH`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 422
+            error: INVALID_QR_SIGNATURE
+            message: The QR code was changed or not made by FinNova, it cannot be paid
+            timestamp: '2026-10-28T09:03:12Z'
+    IntentNotFound:
+      description: Unknown mock checkout
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 404
+            error: INTENT_NOT_FOUND
+            message: Checkout mock_xxx does not exist
+            timestamp: '2026-10-19T10:21:00Z'
+    IntentAlreadyProcessed:
+      description: The checkout was already paid or cancelled
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 409
+            error: INTENT_ALREADY_PROCESSED
+            message: This checkout is already succeeded
+            timestamp: '2026-10-19T10:21:00Z'
+    AssistantUnavailable:
+      description: Ollama is not running, a model is not installed, or the assistant packages are missing
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            status: 503
+            error: ASSISTANT_UNAVAILABLE
+            message: 'The model qwen3:4b-instruct is not installed. Run: ollama pull qwen3:4b-instruct'
+            timestamp: '2026-11-05T09:00:00Z'

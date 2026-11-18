@@ -1,10 +1,33 @@
+# Python
 __pycache__/
 *.pyc
 .venv/
 venv/
-.env
-.env.*
+.pytest_cache/
+
+# local databases (created on first start)
 *.db
+
+# assistant vector store (built by python -m finnova_assistant.ingest)
+Assistant/vectorstore/
+
+# Remix leftovers (we keep the contract, tests and screenshots)
+Blockchain/.deps/
+Blockchain/.workspaces/
+Blockchain/artifacts/
+
+# secrets
+.env
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
+
+
+# Node / React
 node_modules/
 dist/
-.DS_Store
+
+# temporary files left by file syncing tools
+.fuse_hidden*

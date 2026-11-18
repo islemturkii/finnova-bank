@@ -1,0 +1,8 @@
+node_modules/
+dist/
+# Ganache's chain database (npm run chain) and the address of the local deployment
+.ganache-db/
+public/deployment.json
+
+# local demo wallet notes (password)
+demo-wallet.txt

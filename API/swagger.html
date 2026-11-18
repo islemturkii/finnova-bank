@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FinNova Bank API - Swagger UI</title>
+  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui.css">
+  <style>
+    body { margin: 0; background: #fafafa; }
+    .topbar { display: none; }
+    .finnova-header {
+      background: #1d3557; color: #fff; padding: 14px 24px;
+      font-family: Arial, sans-serif; font-size: 14px;
+    }
+    .finnova-header b { font-size: 18px; margin-right: 12px; }
+    .finnova-header code { background: #2f4c74; padding: 2px 6px; border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <div class="finnova-header">
+    <b>FinNova Bank API</b>
+    Click <i>Authorize</i> and enter the API token (locally the demo token <code>finnova-demo-token</code>), then use <i>Try it out</i>.
+  </div>
+  <div id="swagger-ui"></div>
+
+  <script src="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui-bundle.js"></script>
+  <script>
+    window.onload = function () {
+      window.ui = SwaggerUIBundle({
+        url: "openapi.yaml",          // served by app.py at /openapi.yaml
+        dom_id: "#swagger-ui",
+        deepLinking: true,
+        persistAuthorization: true,
+        displayRequestDuration: true,
+        tryItOutEnabled: true
+      });
+    };
+  </script>
+</body>
+</html>

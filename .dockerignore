@@ -1,0 +1,10 @@
+# only API/ and Assistant/finnova_assistant/ go into the image
+*
+!API/
+!Assistant/finnova_assistant/
+API/.venv/
+API/screenshots/
+API/**/__pycache__/
+API/*.db
+API/.pytest_cache/
+Assistant/**/__pycache__/
